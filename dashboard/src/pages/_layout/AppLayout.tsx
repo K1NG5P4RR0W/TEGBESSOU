@@ -1,18 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { NavLink, Outlet, useLocation } from "react-router-dom";
-import { ChevronDown, CircleUser, Folder, LogOut, Moon, Sun } from "lucide-react";
+import { ChevronDown, CircleUser, LogOut, Moon, Sun } from "lucide-react";
 import { useTheme } from "../../design-system/theme";
 import { useAuth } from "../../auth/AuthProvider";
+import { NAV_ENTRIES } from "../../lib/nav";
 import { ROLE_LABELS } from "../../lib/rbac";
 import styles from "./AppLayout.module.css";
-
-interface NavEntry {
-  to: string;
-  icon: typeof Folder;
-  label: string;
-}
-
-const NAV: NavEntry[] = [{ to: "/engagements", icon: Folder, label: "Engagements" }];
 
 function pageTitle(pathname: string): string {
   if (pathname.startsWith("/engagements/")) {
@@ -20,6 +13,24 @@ function pageTitle(pathname: string): string {
   }
   if (pathname.startsWith("/engagements")) {
     return "Engagements";
+  }
+  if (pathname.startsWith("/cockpit")) {
+    return "Cockpit";
+  }
+  if (pathname.startsWith("/findings")) {
+    return "Findings";
+  }
+  if (pathname.startsWith("/reports")) {
+    return "Rapports";
+  }
+  if (pathname.startsWith("/knowledge")) {
+    return "Base de connaissances";
+  }
+  if (pathname.startsWith("/admin")) {
+    return "Administration";
+  }
+  if (pathname.startsWith("/settings")) {
+    return "Paramètres";
   }
   return "TEGBESSOU";
 }
@@ -67,7 +78,7 @@ export function AppLayout(): JSX.Element {
           <span className={styles.brandName}>TEGBESSOU</span>
         </div>
         <nav className={styles.nav} aria-label="Navigation principale">
-          {NAV.map(({ to, icon: Icon, label }) => (
+          {NAV_ENTRIES.map(({ to, icon: Icon, label }) => (
             <NavLink
               key={to}
               to={to}
@@ -75,6 +86,7 @@ export function AppLayout(): JSX.Element {
                 `${styles.navItem} ${isActive ? styles.navItemActive : ""}`
               }
               title={label}
+              aria-label={label}
             >
               <Icon size={20} aria-hidden="true" />
               <span className={styles.navLabel}>{label}</span>
