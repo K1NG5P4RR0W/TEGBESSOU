@@ -1,0 +1,33 @@
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.dot {
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.draft {
+  color: var(--text-muted);
+}
+
+.active {
+  color: var(--accent);
+}
+
+.paused {
+  color: var(--sev-medium-fg);
+}
+
+.closed {
+  color: var(--text-muted);
+  opacity: 0.8;
+}

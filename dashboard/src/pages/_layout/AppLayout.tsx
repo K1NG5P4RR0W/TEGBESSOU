@@ -1,56 +1,137 @@
-import { Outlet } from "react-router-dom";
-import {
-  Folder,
-  Network,
-  Bug,
-  FileText,
-  BookOpen,
-  Terminal,
-  Settings,
-  Shield,
-  Sun,
-  Moon,
-  CircleUser,
-} from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { NavLink, Outlet, useLocation } from "react-router-dom";
+import { ChevronDown, CircleUser, Folder, LogOut, Moon, Sun } from "lucide-react";
 import { useTheme } from "../../design-system/theme";
+import { useAuth } from "../../auth/AuthProvider";
+import { ROLE_LABELS } from "../../lib/rbac";
 import styles from "./AppLayout.module.css";
 
-const NAV = [
-  { icon: Folder, label: "Engagements" },
-  { icon: Network, label: "Carte de reconnaissance" },
-  { icon: Bug, label: "Findings" },
-  { icon: FileText, label: "Rapports" },
-  { icon: BookOpen, label: "Base de connaissances" },
-  { icon: Terminal, label: "DevTools" },
-  { icon: Settings, label: "Paramètres" },
-  { icon: Shield, label: "Administration" },
-];
+interface NavEntry {
+  to: string;
+  icon: typeof Folder;
+  label: string;
+}
+
+const NAV: NavEntry[] = [{ to: "/engagements", icon: Folder, label: "Engagements" }];
+
+function pageTitle(pathname: string): string {
+  if (pathname.startsWith("/engagements/")) {
+    return "Engagement";
+  }
+  if (pathname.startsWith("/engagements")) {
+    return "Engagements";
+  }
+  return "TEGBESSOU";
+}
 
 export function AppLayout(): JSX.Element {
   const { theme, toggle } = useTheme();
+  const { user, logout } = useAuth();
+  const location = useLocation();
+  const [accountOpen, setAccountOpen] = useState(false);
+  const accountRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setAccountOpen(false);
+  }, [location.pathname]);
+
+  useEffect(() => {
+    if (!accountOpen) {
+      return;
+    }
+    function handlePointer(event: MouseEvent): void {
+      if (accountRef.current !== null && !accountRef.current.contains(event.target as Node)) {
+        setAccountOpen(false);
+      }
+    }
+    function handleKey(event: KeyboardEvent): void {
+      if (event.key === "Escape") {
+        setAccountOpen(false);
+      }
+    }
+    document.addEventListener("mousedown", handlePointer);
+    document.addEventListener("keydown", handleKey);
+    return () => {
+      document.removeEventListener("mousedown", handlePointer);
+      document.removeEventListener("keydown", handleKey);
+    };
+  }, [accountOpen]);
+
   return (
     <div className={styles.app}>
       <aside className={styles.sidebar}>
-        <div className={styles.logo}>TEGBESSOU</div>
-        <nav className={styles.nav}>
-          {NAV.map(({ icon: Icon, label }) => (
-            <button key={label} className={styles.navItem} type="button">
-              <Icon size={20} />
-              <span>{label}</span>
-            </button>
+        <div className={styles.brand}>
+          <span className={styles.brandMark} aria-hidden="true">
+            T
+          </span>
+          <span className={styles.brandName}>TEGBESSOU</span>
+        </div>
+        <nav className={styles.nav} aria-label="Navigation principale">
+          {NAV.map(({ to, icon: Icon, label }) => (
+            <NavLink
+              key={to}
+              to={to}
+              className={({ isActive }) =>
+                `${styles.navItem} ${isActive ? styles.navItemActive : ""}`
+              }
+              title={label}
+            >
+              <Icon size={20} aria-hidden="true" />
+              <span className={styles.navLabel}>{label}</span>
+            </NavLink>
           ))}
         </nav>
+        <p className={styles.sidebarNote}>Socle frontend · contrats réels uniquement</p>
       </aside>
+
       <div className={styles.main}>
         <header className={styles.topbar}>
-          <span className={styles.crumb}>Tableau de bord</span>
+          <span className={styles.crumb}>{pageTitle(location.pathname)}</span>
           <div className={styles.actions}>
-            <button className={styles.iconBtn} type="button" onClick={toggle} aria-label="Basculer le thème">
+            <button
+              className={styles.iconBtn}
+              type="button"
+              onClick={toggle}
+              aria-label={theme === "dark" ? "Activer le thème clair" : "Activer le thème sombre"}
+              title={theme === "dark" ? "Thème clair" : "Thème sombre"}
+            >
               {theme === "dark" ? <Sun size={20} /> : <Moon size={20} />}
             </button>
-            <button className={styles.iconBtn} type="button" aria-label="Compte">
-              <CircleUser size={20} />
-            </button>
+
+            <div className={styles.account} ref={accountRef}>
+              <button
+                className={styles.accountButton}
+                type="button"
+                aria-haspopup="menu"
+                aria-expanded={accountOpen}
+                onClick={() => setAccountOpen((open) => !open)}
+              >
+                <CircleUser size={20} aria-hidden="true" />
+                <span className={styles.accountRole}>
+                  {user !== null ? ROLE_LABELS[user.role] : "Compte"}
+                </span>
+                <ChevronDown size={14} aria-hidden="true" />
+              </button>
+              {accountOpen ? (
+                <div className={styles.menu} role="menu">
+                  <div className={styles.menuHeader}>
+                    <span className={styles.menuName}>{user?.email ?? "Opérateur"}</span>
+                    <span className={styles.menuMeta}>
+                      {user !== null ? `${ROLE_LABELS[user.role]} · ${user.id}` : ""}
+                    </span>
+                  </div>
+                  <button
+                    className={styles.menuItem}
+                    type="button"
+                    role="menuitem"
+                    onClick={logout}
+                  >
+                    <LogOut size={16} aria-hidden="true" />
+                    Se déconnecter
+                  </button>
+                </div>
+              ) : null}
+            </div>
           </div>
         </header>
         <section className={styles.content}>
