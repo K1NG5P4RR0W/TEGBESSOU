@@ -59,10 +59,21 @@ The application shell provides a persistent sidebar with seven entries:
 - Administration
 - Paramètres
 
-Only the Engagements flow is functional at this stage. Cockpit, Findings,
-Rapports, Knowledge, Administration, and Paramètres are stub screens that
-explicitly state "Cette section sera disponible dans une prochaine version."
-No functionality is implied for these routes yet.
+Shell routes:
+
+| Route | Status |
+| --- | --- |
+| `/engagements`, `/engagements/:id` | Functional (list, create, detail) |
+| `/cockpit` | Stub |
+| `/findings` | Stub |
+| `/reports` | Stub |
+| `/knowledge` | Stub |
+| `/admin` | Stub |
+| `/settings` | Stub |
+
+Only the Engagements flow is functional at this stage. Stub screens display
+"Cette section sera disponible dans une prochaine version." No functionality
+is implied for these routes yet.
 
 Verify the dashboard locally:
 
