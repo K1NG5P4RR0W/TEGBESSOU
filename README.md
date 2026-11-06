@@ -41,6 +41,35 @@ See `docs/ONBOARDING.md` for the full walkthrough and common pitfalls.
 Under active, brick-by-brick implementation (see `docs/ROADMAP.md`).
 Foundations (data model + auth + guards) and engagement mechanics are in place.
 
+## Dashboard
+
+The React dashboard lives in `dashboard/` and talks only to real API
+contracts. Authentication uses the JWT access/refresh flow; the frontend
+mirrors backend RBAC (`viewer`, `analyst`, `lead`, `admin`) while the API
+remains the authority. The Engagements flow is functional end to end: list,
+filter, create (lead and above), and detail.
+
+The application shell provides a persistent sidebar with seven entries:
+
+- Engagements
+- Cockpit
+- Findings
+- Rapports
+- Knowledge
+- Administration
+- Paramètres
+
+Only the Engagements flow is functional at this stage. Cockpit, Findings,
+Rapports, Knowledge, Administration, and Paramètres are stub screens that
+explicitly state "Cette section sera disponible dans une prochaine version."
+No functionality is implied for these routes yet.
+
+Verify the dashboard locally:
+
+    cd dashboard && npm run typecheck && npm run lint && npm run test
+
+The frontend test suite currently runs 38 tests.
+
 ## License
 
 AGPL-3.0-or-later — see `LICENSE`. Authorized systems only: see `USAGE_POLICY.md`.
