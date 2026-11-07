@@ -156,6 +156,25 @@ async def get_engagement(
     )
 
 
+@router.get("/{engagement_id}/authorization")
+async def get_authorization(
+    engagement_id: uuid.UUID,
+    _: CurrentUser = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> AuthorizationOut:
+    await _get_engagement(session, engagement_id)
+    auth = await session.scalar(
+        select(Authorization).where(Authorization.engagement_id == engagement_id)
+    )
+    if auth is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="autorisation absente")
+    return AuthorizationOut(
+        source_kind=auth.source_kind,
+        content_hash=auth.content_hash,
+        has_file=auth.storage_ref is not None,
+    )
+
+
 @router.post("/{engagement_id}/authorization", status_code=status.HTTP_201_CREATED)
 async def upload_authorization(
     engagement_id: uuid.UUID,
@@ -225,6 +244,26 @@ async def upload_authorization(
     return AuthorizationOut(
         source_kind=source_kind, content_hash=content_hash, has_file=storage_ref is not None
     )
+
+
+@router.get("/{engagement_id}/scope")
+async def list_scope(
+    engagement_id: uuid.UUID,
+    _: CurrentUser = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> list[ScopeOut]:
+    await _get_engagement(session, engagement_id)
+    rows = (
+        await session.scalars(
+            select(ScopeEntry)
+            .where(ScopeEntry.engagement_id == engagement_id)
+            .order_by(ScopeEntry.created_at, ScopeEntry.id)
+        )
+    ).all()
+    return [
+        ScopeOut(id=str(e.id), kind=e.kind, value=e.value, disposition=e.disposition)
+        for e in rows
+    ]
 
 
 @router.post("/{engagement_id}/scope", status_code=status.HTTP_201_CREATED)

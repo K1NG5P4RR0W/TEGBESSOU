@@ -118,6 +118,92 @@ async def test_check_target_requires_active_engagement(
     assert resp.status_code == 409  # engagement non actif
 
 
+async def test_get_authorization_returns_metadata(
+    client: AsyncClient, session: AsyncSession
+) -> None:
+    token = await _lead_token(session)
+    eid = await _create_engagement(client, token)
+    files = {"file": ("sow.pdf", b"%PDF-1.4 fake sow", "application/pdf")}
+    up = await client.post(
+        f"/engagements/{eid}/authorization",
+        headers=_auth(token),
+        data={"source_kind": "sow"},
+        files=files,
+    )
+    assert up.status_code == 201, up.text
+
+    resp = await client.get(f"/engagements/{eid}/authorization", headers=_auth(token))
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["source_kind"] == "sow"
+    assert body["has_file"] is True
+    assert body["content_hash"]
+
+
+async def test_get_authorization_missing_returns_404(
+    client: AsyncClient, session: AsyncSession
+) -> None:
+    token = await _lead_token(session)
+    eid = await _create_engagement(client, token)
+    resp = await client.get(f"/engagements/{eid}/authorization", headers=_auth(token))
+    assert resp.status_code == 404
+
+
+async def test_get_scope_returns_entries(client: AsyncClient, session: AsyncSession) -> None:
+    token = await _lead_token(session)
+    eid = await _create_engagement(client, token)
+    for payload in (
+        {"kind": "domain", "value": "*.target.test", "disposition": "in_scope"},
+        {"kind": "ip", "value": "10.0.0.1", "disposition": "out_of_scope"},
+    ):
+        created = await client.post(
+            f"/engagements/{eid}/scope", headers=_auth(token), json=payload
+        )
+        assert created.status_code == 201
+
+    resp = await client.get(f"/engagements/{eid}/scope", headers=_auth(token))
+    assert resp.status_code == 200, resp.text
+    entries = resp.json()
+    assert len(entries) == 2
+    assert entries[0]["kind"] == "domain"
+    assert entries[0]["value"] == "*.target.test"
+    assert entries[0]["disposition"] == "in_scope"
+    assert entries[1]["kind"] == "ip"
+    assert entries[1]["value"] == "10.0.0.1"
+    assert entries[1]["disposition"] == "out_of_scope"
+    assert all(entry["id"] for entry in entries)
+
+
+async def test_get_scope_empty_returns_list(client: AsyncClient, session: AsyncSession) -> None:
+    token = await _lead_token(session)
+    eid = await _create_engagement(client, token)
+    resp = await client.get(f"/engagements/{eid}/scope", headers=_auth(token))
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == []
+
+
+async def test_read_endpoints_unknown_engagement_return_404(
+    client: AsyncClient, session: AsyncSession
+) -> None:
+    token = await _lead_token(session)
+    missing = uuid.uuid4()
+    auth_resp = await client.get(f"/engagements/{missing}/authorization", headers=_auth(token))
+    assert auth_resp.status_code == 404
+    scope_resp = await client.get(f"/engagements/{missing}/scope", headers=_auth(token))
+    assert scope_resp.status_code == 404
+
+
+async def test_read_endpoints_require_authentication(
+    client: AsyncClient, session: AsyncSession
+) -> None:
+    token = await _lead_token(session)
+    eid = await _create_engagement(client, token)
+    auth_resp = await client.get(f"/engagements/{eid}/authorization")
+    assert auth_resp.status_code == 401
+    scope_resp = await client.get(f"/engagements/{eid}/scope")
+    assert scope_resp.status_code == 401
+
+
 async def test_rejected_file_type(client: AsyncClient, session: AsyncSession) -> None:
     token = await _lead_token(session)
     eid = await _create_engagement(client, token)
