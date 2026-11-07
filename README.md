@@ -75,6 +75,14 @@ Only the Engagements flow is functional at this stage. Stub screens display
 "Cette section sera disponible dans une prochaine version." No functionality
 is implied for these routes yet.
 
+Where things live:
+
+- `dashboard/src/pages/` — screens: Engagements, Login, and the stub pages.
+- `dashboard/src/pages/_layout/AppLayout.tsx` — application shell and sidebar.
+- `dashboard/src/lib/nav.ts` — navigation registry (route, icon, label).
+- `dashboard/src/api/` and `dashboard/src/hooks/` — HTTP client and TanStack Query hooks.
+- `dashboard/src/design-system/` — shared components and design tokens.
+
 Verify the dashboard locally:
 
     cd dashboard && npm run typecheck && npm run lint && npm run test
