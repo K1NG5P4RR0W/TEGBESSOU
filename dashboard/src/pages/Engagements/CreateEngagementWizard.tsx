@@ -1,4 +1,5 @@
 import { useId, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import { ApiError } from "../../api/client";
 import type {
   Authorization,
@@ -18,6 +19,7 @@ import { Input } from "../../design-system/components/Input";
 import { Modal } from "../../design-system/components/Modal";
 import { Select } from "../../design-system/components/Select";
 import {
+  useActivateEngagement,
   useAddScope,
   useCreateEngagement,
   useUploadAuthorization,
@@ -178,6 +180,28 @@ function scopeErrorMessage(error: unknown): string {
   return "L'ajout du scope a échoué. Vérifiez la connexion à la gateway.";
 }
 
+function activationErrorMessage(error: unknown): string {
+  if (error instanceof ApiError) {
+    switch (error.status) {
+      case 400:
+        return error.detail !== ""
+          ? error.detail
+          : "L'engagement ne peut pas être activé : autorisation requise.";
+      case 403:
+        return "Votre rôle ne permet pas d'activer cet engagement (lead requis).";
+      case 404:
+        return "Engagement introuvable.";
+      case 409:
+        return error.detail !== ""
+          ? error.detail
+          : "L'engagement est déjà activé ou clos.";
+      default:
+        return error.detail;
+    }
+  }
+  return "L'activation a échoué. Vérifiez la connexion à la gateway.";
+}
+
 export function CreateEngagementWizard({
   open,
   onClose,
@@ -192,6 +216,7 @@ function CreateEngagementWizardContent({
   onClose,
 }: CreateEngagementWizardContentProps): JSX.Element {
   const { can } = useAuth();
+  const navigate = useNavigate();
   const canCreate = can("createEngagement");
   const nameId = useId();
   const modeId = useId();
@@ -230,15 +255,20 @@ function CreateEngagementWizardContent({
   const [pendingScope, setPendingScope] = useState<PendingScopeEntry[]>([]);
   const [savedScope, setSavedScope] = useState<ScopeEntry[]>([]);
   const [editingScope, setEditingScope] = useState<PendingScopeEntry | null>(null);
+  const [activationError, setActivationError] = useState<string | null>(null);
   const mutation = useCreateEngagement();
   const authMutation = useUploadAuthorization();
   const addMutation = useAddScope();
+  const activateMutation = useActivateEngagement();
 
   const hasInScope =
     pendingScope.some((entry) => entry.disposition === "in_scope") ||
     savedScope.some((entry) => entry.disposition === "in_scope");
 
   function requestClose(): void {
+    if (activateMutation.isPending) {
+      return;
+    }
     const formBlank = name.trim() === "" && client.trim() === "";
     const authBlank =
       authFile === null && authUrl.trim() === "" && authText.trim() === "";
@@ -247,6 +277,11 @@ function CreateEngagementWizardContent({
       return;
     }
     setCloseConfirm(true);
+  }
+
+  function goToActivation(): void {
+    setActivationError(null);
+    setStep(3);
   }
 
   async function handleSubmit(): Promise<void> {
@@ -694,7 +729,7 @@ function CreateEngagementWizardContent({
     }
     setScopeSubmitError(null);
     if (pendingScope.length === 0) {
-      setStep(3);
+      goToActivation();
       return;
     }
 
@@ -725,7 +760,21 @@ function CreateEngagementWizardContent({
         return;
       }
     }
-    setStep(3);
+    goToActivation();
+  }
+
+  async function handleActivate(): Promise<void> {
+    if (draft === null) {
+      return;
+    }
+    setActivationError(null);
+    try {
+      const activated = await activateMutation.mutateAsync(draft.id);
+      onClose();
+      navigate(`/engagements/${activated.id}`);
+    } catch (error) {
+      setActivationError(activationErrorMessage(error));
+    }
   }
 
   function renderScope(): JSX.Element {
@@ -941,11 +990,105 @@ function CreateEngagementWizardContent({
     );
   }
 
-  function renderPanel(): JSX.Element {
+  function renderActivation(): JSX.Element {
+    const isActivating = activateMutation.isPending;
     return (
-      <section className={styles.panel} aria-label={STEPS[step]}>
-        <h3 className={styles.panelTitle}>{STEPS[step]}</h3>
-        <p className={styles.panelText}>Cette étape sera branchée dans une prochaine tâche.</p>
+      <section
+        className={styles.activation}
+        aria-label="Récapitulatif d'activation"
+        aria-busy={isActivating}
+      >
+        {activationError !== null ? (
+          <p className={styles.submitError} role="alert">
+            {activationError}
+          </p>
+        ) : null}
+
+        <div className={styles.recap}>
+          <p className={styles.recapTitle}>Identité</p>
+          <dl className={styles.recapList}>
+            <div>
+              <dt>Nom</dt>
+              <dd>{draft !== null ? draft.name : "—"}</dd>
+            </div>
+            <div>
+              <dt>Mode</dt>
+              <dd>{draft !== null ? MODE_LABELS[draft.mode] : "—"}</dd>
+            </div>
+            <div>
+              <dt>Client</dt>
+              <dd>{client.trim() !== "" ? client.trim() : "Non renseigné"}</dd>
+            </div>
+            <div>
+              <dt>Identifiant</dt>
+              <dd className={styles.recapId}>
+                {draft !== null ? shortId(draft.id) : "—"}
+              </dd>
+            </div>
+          </dl>
+        </div>
+
+        <div className={styles.recap}>
+          <p className={styles.recapTitle}>Autorisation</p>
+          {authorization !== null ? (
+            <dl className={styles.recapList}>
+              <div>
+                <dt>Source</dt>
+                <dd>{SOURCE_LABELS[authorization.source_kind]}</dd>
+              </div>
+              <div>
+                <dt>Empreinte</dt>
+                <dd className={styles.recapHash}>{authorization.content_hash}</dd>
+              </div>
+              <div>
+                <dt>Fichier</dt>
+                <dd>{authorization.has_file ? "Oui" : "Non"}</dd>
+              </div>
+            </dl>
+          ) : (
+            <p className={styles.panelText}>Aucune autorisation enregistrée.</p>
+          )}
+        </div>
+
+        <div className={styles.recap}>
+          <p className={styles.recapTitle}>Scope ({savedScope.length})</p>
+          {savedScope.length > 0 ? (
+            <div className={styles.scopeTableWrapper}>
+              <table className={styles.scopeTable}>
+                <caption className={styles.srOnly}>
+                  Entrées de scope enregistrées
+                </caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Type</th>
+                    <th scope="col">Valeur</th>
+                    <th scope="col">Disposition</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {savedScope.map((entry) => (
+                    <tr key={entry.id}>
+                      <td>{SCOPE_KIND_LABELS[entry.kind]}</td>
+                      <td className={styles.scopeValue}>{entry.value}</td>
+                      <td>
+                        <Badge variant={SCOPE_DISPOSITION_BADGE[entry.disposition]}>
+                          {SCOPE_DISPOSITION_LABELS[entry.disposition]}
+                        </Badge>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <p className={styles.panelText}>Aucune entrée de scope enregistrée.</p>
+          )}
+        </div>
+
+        <p className={styles.activationNote}>
+          L'activation valide l'autorisation et provisionne l'espace de travail de
+          l'engagement.
+        </p>
       </section>
     );
   }
@@ -1029,7 +1172,7 @@ function CreateEngagementWizardContent({
           {pendingScope.length === 0 ? (
             <Button
               type="button"
-              onClick={() => setStep(3)}
+              onClick={goToActivation}
               disabled={!hasInScope || isSaving || editingScope !== null}
             >
               Suivant
@@ -1047,22 +1190,35 @@ function CreateEngagementWizardContent({
       );
     }
 
-    const isLastStep = step === STEPS.length - 1;
+    const isActivating = activateMutation.isPending;
     return (
       <>
-        {cancelButton}
-        <Button variant="secondary" type="button" onClick={() => setStep(step - 1)}>
+        <Button
+          variant="secondary"
+          type="button"
+          onClick={requestClose}
+          disabled={isActivating}
+        >
+          Annuler
+        </Button>
+        <Button
+          variant="secondary"
+          type="button"
+          onClick={() => {
+            setActivationError(null);
+            setStep(2);
+          }}
+          disabled={isActivating}
+        >
           Précédent
         </Button>
-        {isLastStep ? (
-          <Button type="button" disabled>
-            Activation à venir
-          </Button>
-        ) : (
-          <Button type="button" onClick={() => setStep(step + 1)}>
-            Suivant
-          </Button>
-        )}
+        <Button
+          type="button"
+          onClick={() => void handleActivate()}
+          disabled={isActivating || draft === null}
+        >
+          {isActivating ? "Activation…" : "Activer l'engagement"}
+        </Button>
       </>
     );
   }
@@ -1103,7 +1259,7 @@ function CreateEngagementWizardContent({
               ? renderAuthorization()
               : step === 2
                 ? renderScope()
-                : renderPanel()}
+                : renderActivation()}
 
           {closeConfirm ? (
             <div
