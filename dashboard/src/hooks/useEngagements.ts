@@ -120,9 +120,7 @@ export function useActivateEngagement() {
   const queryClient = useQueryClient();
   return useMutation<Engagement, ApiError, string>({
     mutationFn: activateEngagement,
-    onSuccess: (_engagement, engagementId) => {
-      void queryClient.invalidateQueries({ queryKey: engagementKeys.detail(engagementId) });
-      void queryClient.invalidateQueries({ queryKey: engagementKeys.list() });
+    onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: engagementKeys.all });
     },
   });
