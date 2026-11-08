@@ -21,4 +21,11 @@ describe("rbac", () => {
     expect(isRole("admin")).toBe(true);
     expect(isRole("root")).toBe(false);
   });
+
+  it("réserve l'activation d'engagement aux leads et admins", () => {
+    expect(can("viewer", "activateEngagement")).toBe(false);
+    expect(can("analyst", "activateEngagement")).toBe(false);
+    expect(can("lead", "activateEngagement")).toBe(true);
+    expect(can("admin", "activateEngagement")).toBe(true);
+  });
 });

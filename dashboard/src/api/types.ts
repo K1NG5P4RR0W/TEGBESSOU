@@ -43,3 +43,34 @@ export interface Task {
   status: string;
   output_ref: string | null;
 }
+
+export type AuthorizationSourceKind = "sow" | "program_url" | "program_text";
+
+export type ScopeKind = "domain" | "ip" | "cidr" | "contract";
+
+export type ScopeDisposition = "in_scope" | "out_of_scope" | "exclusion";
+
+export interface Authorization {
+  source_kind: AuthorizationSourceKind;
+  content_hash: string;
+  has_file: boolean;
+}
+
+export interface ScopeEntry {
+  id: string;
+  kind: ScopeKind;
+  value: string;
+  disposition: ScopeDisposition;
+}
+
+export type AuthorizationInput =
+  | { source_kind: "sow"; file: File }
+  | { source_kind: "program_url"; program_url: string }
+  | { source_kind: "program_text"; rules_text: string };
+
+export interface AddScopeInput {
+  kind: ScopeKind;
+  value: string;
+  disposition: ScopeDisposition;
+  chain?: string;
+}

@@ -16,6 +16,7 @@ export const PERMISSIONS = {
   createEngagement: "lead",
   manageEngagement: "lead",
   closeEngagement: "lead",
+  activateEngagement: "lead",
   purgeEngagement: "admin",
   manageUsers: "admin",
 } as const satisfies Record<string, Role>;
