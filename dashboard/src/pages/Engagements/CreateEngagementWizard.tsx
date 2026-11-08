@@ -1,21 +1,53 @@
-import { useEffect, useId, useState } from "react";
+import { useId, useState } from "react";
 import { ApiError } from "../../api/client";
-import type { Engagement, EngagementMode } from "../../api/types";
+import type {
+  Authorization,
+  AuthorizationInput,
+  AuthorizationSourceKind,
+  Engagement,
+  EngagementMode,
+} from "../../api/types";
 import { useAuth } from "../../auth/AuthProvider";
 import { Button } from "../../design-system/components/Button";
 import { Field } from "../../design-system/components/Field";
 import { Input } from "../../design-system/components/Input";
 import { Modal } from "../../design-system/components/Modal";
 import { Select } from "../../design-system/components/Select";
-import { useCreateEngagement } from "../../hooks/useEngagements";
+import { useCreateEngagement, useUploadAuthorization } from "../../hooks/useEngagements";
 import { MODE_LABELS, shortId } from "../../lib/format";
 import styles from "./CreateEngagementWizard.module.css";
 
 const MODES = Object.keys(MODE_LABELS) as EngagementMode[];
 const STEPS = ["Identité", "Autorisation", "Scope", "Activation"] as const;
 
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+const ALLOWED_MIME_TYPES: readonly string[] = [
+  "application/pdf",
+  "image/png",
+  "image/jpeg",
+];
+const ALLOWED_EXTENSIONS: readonly string[] = [".pdf", ".png", ".jpg", ".jpeg"];
+const FILE_ACCEPT =
+  ".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg";
+
+const SOURCE_OPTIONS: { kind: AuthorizationSourceKind; label: string }[] = [
+  { kind: "sow", label: "SoW (PDF, PNG, JPG)" },
+  { kind: "program_url", label: "Lien de programme" },
+  { kind: "program_text", label: "Texte des règles" },
+];
+
+const SOURCE_LABELS: Record<AuthorizationSourceKind, string> = {
+  sow: "SoW (PDF, PNG, JPG)",
+  program_url: "Lien de programme",
+  program_text: "Texte des règles",
+};
+
 interface CreateEngagementWizardProps {
   open: boolean;
+  onClose: () => void;
+}
+
+interface CreateEngagementWizardContentProps {
   onClose: () => void;
 }
 
@@ -24,16 +56,77 @@ interface FieldErrors {
   mode?: string;
 }
 
+interface AuthErrors {
+  file?: string;
+  url?: string;
+  text?: string;
+}
+
+function isValidHttpUrl(value: string): boolean {
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function formatFileSize(bytes: number): string {
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} Mo`;
+  }
+  if (bytes >= 1024) {
+    return `${(bytes / 1024).toFixed(1)} Ko`;
+  }
+  return `${bytes} octets`;
+}
+
+function authorizationErrorMessage(error: unknown): string {
+  if (error instanceof ApiError) {
+    switch (error.status) {
+      case 400:
+        return error.detail !== ""
+          ? error.detail
+          : "La source d'autorisation est invalide.";
+      case 413:
+        return "Le fichier dépasse la taille maximale de 10 Mo.";
+      case 415:
+        return "Format non autorisé (PDF, PNG ou JPG).";
+      case 409:
+        return "Une autorisation est déjà enregistrée pour cet engagement.";
+      case 403:
+        return "Votre rôle ne permet pas d'enregistrer une autorisation (lead requis).";
+      default:
+        return error.detail;
+    }
+  }
+  return "L'enregistrement de l'autorisation a échoué. Vérifiez la connexion à la gateway.";
+}
+
 export function CreateEngagementWizard({
   open,
   onClose,
-}: CreateEngagementWizardProps): JSX.Element {
+}: CreateEngagementWizardProps): JSX.Element | null {
+  if (!open) {
+    return null;
+  }
+  return <CreateEngagementWizardContent onClose={onClose} />;
+}
+
+function CreateEngagementWizardContent({
+  onClose,
+}: CreateEngagementWizardContentProps): JSX.Element {
   const { can } = useAuth();
   const canCreate = can("createEngagement");
   const nameId = useId();
   const modeId = useId();
   const clientId = useId();
   const formId = useId();
+  const authFormId = useId();
+  const authSourceName = useId();
+  const fileId = useId();
+  const urlId = useId();
+  const textId = useId();
   const [step, setStep] = useState(0);
   const [draft, setDraft] = useState<Engagement | null>(null);
   const [name, setName] = useState("");
@@ -42,26 +135,21 @@ export function CreateEngagementWizard({
   const [errors, setErrors] = useState<FieldErrors>({});
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [closeConfirm, setCloseConfirm] = useState(false);
+  const [authSource, setAuthSource] = useState<AuthorizationSourceKind>("sow");
+  const [authFile, setAuthFile] = useState<File | null>(null);
+  const [authUrl, setAuthUrl] = useState("");
+  const [authText, setAuthText] = useState("");
+  const [authErrors, setAuthErrors] = useState<AuthErrors>({});
+  const [authSubmitError, setAuthSubmitError] = useState<string | null>(null);
+  const [authorization, setAuthorization] = useState<Authorization | null>(null);
   const mutation = useCreateEngagement();
-
-  useEffect(() => {
-    if (open) {
-      setStep(0);
-      setDraft(null);
-      setName("");
-      setMode("pentest");
-      setClient("");
-      setErrors({});
-      setSubmitError(null);
-      setCloseConfirm(false);
-      mutation.reset();
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open]);
+  const authMutation = useUploadAuthorization();
 
   function requestClose(): void {
     const formBlank = name.trim() === "" && client.trim() === "";
-    if (draft === null && formBlank) {
+    const authBlank =
+      authFile === null && authUrl.trim() === "" && authText.trim() === "";
+    if (draft === null && formBlank && authBlank) {
       onClose();
       return;
     }
@@ -103,6 +191,89 @@ export function CreateEngagementWizard({
       } else {
         setSubmitError("La création a échoué. Vérifiez la connexion à la gateway.");
       }
+    }
+  }
+
+  function handleSourceChange(nextSource: AuthorizationSourceKind): void {
+    setAuthSource(nextSource);
+    setAuthFile(null);
+    setAuthUrl("");
+    setAuthText("");
+    setAuthErrors({});
+    setAuthSubmitError(null);
+  }
+
+  function clearAuthError(key: keyof AuthErrors): void {
+    setAuthErrors((current) => ({
+      file: key === "file" ? undefined : current.file,
+      url: key === "url" ? undefined : current.url,
+      text: key === "text" ? undefined : current.text,
+    }));
+  }
+
+  function validateAuthorization(): {
+    input: AuthorizationInput | null;
+    errors: AuthErrors;
+  } {
+    const nextErrors: AuthErrors = {};
+    let input: AuthorizationInput | null = null;
+
+    if (authSource === "sow") {
+      if (authFile === null) {
+        nextErrors.file = "Le fichier est requis.";
+      } else if (
+        !ALLOWED_MIME_TYPES.includes(authFile.type) &&
+        !ALLOWED_EXTENSIONS.some((extension) =>
+          authFile.name.toLowerCase().endsWith(extension),
+        )
+      ) {
+        nextErrors.file = "Format non autorisé (PDF, PNG ou JPG).";
+      } else if (authFile.size > MAX_UPLOAD_BYTES) {
+        nextErrors.file = "Le fichier dépasse la taille maximale de 10 Mo.";
+      } else {
+        input = { source_kind: "sow", file: authFile };
+      }
+    } else if (authSource === "program_url") {
+      const value = authUrl.trim();
+      if (value === "") {
+        nextErrors.url = "Le lien du programme est requis.";
+      } else if (!isValidHttpUrl(value)) {
+        nextErrors.url = "Le lien doit être une URL http(s) valide.";
+      } else {
+        input = { source_kind: "program_url", program_url: value };
+      }
+    } else {
+      const value = authText.trim();
+      if (value === "") {
+        nextErrors.text = "Le texte des règles est requis.";
+      } else {
+        input = { source_kind: "program_text", rules_text: value };
+      }
+    }
+
+    return { input, errors: nextErrors };
+  }
+
+  async function handleAuthorizationSubmit(): Promise<void> {
+    if (draft === null) {
+      return;
+    }
+    const { input, errors: nextErrors } = validateAuthorization();
+    setAuthErrors(nextErrors);
+    setAuthSubmitError(null);
+    if (input === null) {
+      return;
+    }
+
+    try {
+      const result = await authMutation.mutateAsync({
+        engagementId: draft.id,
+        input,
+      });
+      setAuthorization(result);
+      setStep(2);
+    } catch (error) {
+      setAuthSubmitError(authorizationErrorMessage(error));
     }
   }
 
@@ -190,6 +361,139 @@ export function CreateEngagementWizard({
     );
   }
 
+  function renderAuthorization(): JSX.Element {
+    if (authorization !== null) {
+      return (
+        <section className={styles.recap} aria-label="Autorisation enregistrée">
+          <p className={styles.recapTitle}>Autorisation enregistrée</p>
+          <dl className={styles.recapList}>
+            <div>
+              <dt>Source</dt>
+              <dd>{SOURCE_LABELS[authorization.source_kind]}</dd>
+            </div>
+            <div>
+              <dt>Empreinte</dt>
+              <dd className={styles.recapHash}>{authorization.content_hash}</dd>
+            </div>
+            <div>
+              <dt>Fichier</dt>
+              <dd>{authorization.has_file ? "Oui" : "Non"}</dd>
+            </div>
+          </dl>
+        </section>
+      );
+    }
+
+    return (
+      <form
+        id={authFormId}
+        className={styles.form}
+        onSubmit={(event) => {
+          event.preventDefault();
+          void handleAuthorizationSubmit();
+        }}
+        aria-busy={authMutation.isPending}
+      >
+        {authSubmitError !== null ? (
+          <p className={styles.submitError} role="alert">
+            {authSubmitError}
+          </p>
+        ) : null}
+
+        <fieldset className={styles.sourceGroup}>
+          <legend className={styles.sourceLegend}>Source d'autorisation</legend>
+          {SOURCE_OPTIONS.map((option) => (
+            <label key={option.kind} className={styles.sourceOption}>
+              <input
+                type="radio"
+                name={authSourceName}
+                value={option.kind}
+                checked={authSource === option.kind}
+                onChange={() => handleSourceChange(option.kind)}
+              />
+              <span>{option.label}</span>
+            </label>
+          ))}
+        </fieldset>
+
+        {authSource === "sow" ? (
+          <Field
+            label="Document SoW"
+            htmlFor={fileId}
+            required
+            hint="PDF, PNG ou JPG, 10 Mo maximum."
+            error={authErrors.file}
+          >
+            <Input
+              id={fileId}
+              type="file"
+              accept={FILE_ACCEPT}
+              className={styles.fileInput}
+              onChange={(event) => {
+                setAuthFile(event.target.files?.[0] ?? null);
+                clearAuthError("file");
+              }}
+              invalid={authErrors.file !== undefined}
+              aria-describedby={
+                authErrors.file !== undefined ? `${fileId}-error` : `${fileId}-hint`
+              }
+            />
+            {authFile !== null ? (
+              <p className={styles.fileMeta}>
+                <span className={styles.fileName}>{authFile.name}</span>
+                <span className={styles.fileSize}>{formatFileSize(authFile.size)}</span>
+              </p>
+            ) : null}
+          </Field>
+        ) : authSource === "program_url" ? (
+          <Field
+            label="Lien du programme"
+            htmlFor={urlId}
+            required
+            error={authErrors.url}
+          >
+            <Input
+              id={urlId}
+              type="url"
+              value={authUrl}
+              onChange={(event) => {
+                setAuthUrl(event.target.value);
+                clearAuthError("url");
+              }}
+              placeholder="https://…"
+              invalid={authErrors.url !== undefined}
+              aria-describedby={
+                authErrors.url !== undefined ? `${urlId}-error` : undefined
+              }
+            />
+          </Field>
+        ) : (
+          <Field
+            label="Texte des règles"
+            htmlFor={textId}
+            required
+            error={authErrors.text}
+          >
+            <textarea
+              id={textId}
+              className={styles.textarea}
+              rows={6}
+              value={authText}
+              onChange={(event) => {
+                setAuthText(event.target.value);
+                clearAuthError("text");
+              }}
+              aria-invalid={authErrors.text !== undefined}
+              aria-describedby={
+                authErrors.text !== undefined ? `${textId}-error` : undefined
+              }
+            />
+          </Field>
+        )}
+      </form>
+    );
+  }
+
   function renderPanel(): JSX.Element {
     return (
       <section className={styles.panel} aria-label={STEPS[step]}>
@@ -235,6 +539,26 @@ export function CreateEngagementWizard({
       );
     }
 
+    if (step === 1) {
+      return (
+        <>
+          {cancelButton}
+          <Button variant="secondary" type="button" onClick={() => setStep(0)}>
+            Précédent
+          </Button>
+          {authorization !== null ? (
+            <Button type="button" onClick={() => setStep(2)}>
+              Suivant
+            </Button>
+          ) : (
+            <Button type="submit" form={authFormId} disabled={authMutation.isPending}>
+              {authMutation.isPending ? "Enregistrement…" : "Enregistrer l'autorisation"}
+            </Button>
+          )}
+        </>
+      );
+    }
+
     const isLastStep = step === STEPS.length - 1;
     return (
       <>
@@ -256,7 +580,7 @@ export function CreateEngagementWizard({
   }
 
   return (
-    <Modal open={open} title="Nouvel engagement" onClose={requestClose} footer={renderFooter()}>
+    <Modal open title="Nouvel engagement" onClose={requestClose} footer={renderFooter()}>
       {!canCreate ? (
         <div className={styles.permission}>
           <p className={styles.permissionTitle}>Rôle lead requis</p>
@@ -285,7 +609,7 @@ export function CreateEngagementWizard({
             })}
           </ol>
 
-          {step === 0 ? renderIdentity() : renderPanel()}
+          {step === 0 ? renderIdentity() : step === 1 ? renderAuthorization() : renderPanel()}
 
           {closeConfirm ? (
             <div
