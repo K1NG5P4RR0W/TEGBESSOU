@@ -1,5 +1,5 @@
 import { useId, useMemo, useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link } from "react-router-dom";
 import { ChevronRight, Plus, Search, SlidersHorizontal } from "lucide-react";
 import { useAuth } from "../../auth/AuthProvider";
 import { ApiError } from "../../api/client";
@@ -14,7 +14,7 @@ import { Skeleton } from "../../design-system/components/Skeleton";
 import { StatusChip } from "../../design-system/components/StatusChip";
 import { useEngagements } from "../../hooks/useEngagements";
 import { MODE_LABELS, phaseLabel, shortId } from "../../lib/format";
-import { CreateEngagementModal } from "./CreateEngagementModal";
+import { CreateEngagementWizard } from "./CreateEngagementWizard";
 import styles from "./Engagements.module.css";
 
 type StatusFilter = EngagementStatus | "all";
@@ -25,7 +25,6 @@ const STATUSES: EngagementStatus[] = ["draft", "active", "paused", "closed"];
 
 export function Engagements(): JSX.Element {
   const { can } = useAuth();
-  const navigate = useNavigate();
   const { data, isPending, isError, error, refetch, isFetching } = useEngagements();
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
@@ -263,11 +262,7 @@ export function Engagements(): JSX.Element {
         </p>
       ) : null}
 
-      <CreateEngagementModal
-        open={createOpen}
-        onClose={() => setCreateOpen(false)}
-        onCreated={(engagement) => navigate(`/engagements/${engagement.id}`)}
-      />
+      <CreateEngagementWizard open={createOpen} onClose={() => setCreateOpen(false)} />
     </div>
   );
 }
