@@ -24,7 +24,7 @@ import {
   useCreateEngagement,
   useUploadAuthorization,
 } from "../../hooks/useEngagements";
-import { MODE_LABELS, shortId } from "../../lib/format";
+import { MODE_LABELS, STATUS_LABELS, shortId } from "../../lib/format";
 import styles from "./CreateEngagementWizard.module.css";
 
 const MODES = Object.keys(MODE_LABELS) as EngagementMode[];
@@ -764,7 +764,7 @@ function CreateEngagementWizardContent({
   }
 
   async function handleActivate(): Promise<void> {
-    if (draft === null) {
+    if (draft === null || authorization === null) {
       return;
     }
     setActivationError(null);
@@ -1016,6 +1016,10 @@ function CreateEngagementWizardContent({
               <dd>{draft !== null ? MODE_LABELS[draft.mode] : "—"}</dd>
             </div>
             <div>
+              <dt>Statut</dt>
+              <dd>{draft !== null ? STATUS_LABELS[draft.status] : "—"}</dd>
+            </div>
+            <div>
               <dt>Client</dt>
               <dd>{client.trim() !== "" ? client.trim() : "Non renseigné"}</dd>
             </div>
@@ -1215,7 +1219,7 @@ function CreateEngagementWizardContent({
         <Button
           type="button"
           onClick={() => void handleActivate()}
-          disabled={isActivating || draft === null}
+          disabled={isActivating || draft === null || authorization === null}
         >
           {isActivating ? "Activation…" : "Activer l'engagement"}
         </Button>
