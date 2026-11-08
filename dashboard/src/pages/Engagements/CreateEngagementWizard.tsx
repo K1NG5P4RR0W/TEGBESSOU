@@ -6,14 +6,22 @@ import type {
   AuthorizationSourceKind,
   Engagement,
   EngagementMode,
+  ScopeDisposition,
+  ScopeEntry,
+  ScopeKind,
 } from "../../api/types";
 import { useAuth } from "../../auth/AuthProvider";
+import { Badge } from "../../design-system/components/Badge";
 import { Button } from "../../design-system/components/Button";
 import { Field } from "../../design-system/components/Field";
 import { Input } from "../../design-system/components/Input";
 import { Modal } from "../../design-system/components/Modal";
 import { Select } from "../../design-system/components/Select";
-import { useCreateEngagement, useUploadAuthorization } from "../../hooks/useEngagements";
+import {
+  useAddScope,
+  useCreateEngagement,
+  useUploadAuthorization,
+} from "../../hooks/useEngagements";
 import { MODE_LABELS, shortId } from "../../lib/format";
 import styles from "./CreateEngagementWizard.module.css";
 
@@ -42,6 +50,44 @@ const SOURCE_LABELS: Record<AuthorizationSourceKind, string> = {
   program_text: "Texte des règles",
 };
 
+const SCOPE_KIND_OPTIONS: { kind: ScopeKind; label: string }[] = [
+  { kind: "domain", label: "Domaine" },
+  { kind: "ip", label: "IP" },
+  { kind: "cidr", label: "CIDR" },
+  { kind: "contract", label: "Contrat" },
+];
+
+const SCOPE_DISPOSITION_OPTIONS: {
+  disposition: ScopeDisposition;
+  label: string;
+}[] = [
+  { disposition: "in_scope", label: "In scope" },
+  { disposition: "out_of_scope", label: "Hors scope" },
+  { disposition: "exclusion", label: "Exclusion" },
+];
+
+const SCOPE_KIND_LABELS: Record<ScopeKind, string> = {
+  domain: "Domaine",
+  ip: "IP",
+  cidr: "CIDR",
+  contract: "Contrat",
+};
+
+const SCOPE_DISPOSITION_LABELS: Record<ScopeDisposition, string> = {
+  in_scope: "In scope",
+  out_of_scope: "Hors scope",
+  exclusion: "Exclusion",
+};
+
+const SCOPE_DISPOSITION_BADGE: Record<
+  ScopeDisposition,
+  "success" | "warning" | "danger"
+> = {
+  in_scope: "success",
+  out_of_scope: "warning",
+  exclusion: "danger",
+};
+
 interface CreateEngagementWizardProps {
   open: boolean;
   onClose: () => void;
@@ -60,6 +106,16 @@ interface AuthErrors {
   file?: string;
   url?: string;
   text?: string;
+}
+
+interface ScopeFormErrors {
+  value?: string;
+}
+
+interface PendingScopeEntry {
+  kind: ScopeKind;
+  value: string;
+  disposition: ScopeDisposition;
 }
 
 function isValidHttpUrl(value: string): boolean {
@@ -103,6 +159,25 @@ function authorizationErrorMessage(error: unknown): string {
   return "L'enregistrement de l'autorisation a échoué. Vérifiez la connexion à la gateway.";
 }
 
+function scopeErrorMessage(error: unknown): string {
+  if (error instanceof ApiError) {
+    switch (error.status) {
+      case 403:
+        return "Votre rôle ne permet pas d'ajouter une entrée de scope (lead requis).";
+      case 422:
+      case 400:
+        return error.detail !== ""
+          ? error.detail
+          : "L'entrée de scope est invalide.";
+      case 404:
+        return "Engagement introuvable.";
+      default:
+        return error.detail;
+    }
+  }
+  return "L'ajout du scope a échoué. Vérifiez la connexion à la gateway.";
+}
+
 export function CreateEngagementWizard({
   open,
   onClose,
@@ -127,6 +202,10 @@ function CreateEngagementWizardContent({
   const fileId = useId();
   const urlId = useId();
   const textId = useId();
+  const scopeFormId = useId();
+  const scopeKindId = useId();
+  const scopeValueId = useId();
+  const scopeDispositionId = useId();
   const [step, setStep] = useState(0);
   const [draft, setDraft] = useState<Engagement | null>(null);
   const [name, setName] = useState("");
@@ -142,14 +221,28 @@ function CreateEngagementWizardContent({
   const [authErrors, setAuthErrors] = useState<AuthErrors>({});
   const [authSubmitError, setAuthSubmitError] = useState<string | null>(null);
   const [authorization, setAuthorization] = useState<Authorization | null>(null);
+  const [scopeKind, setScopeKind] = useState<ScopeKind>("domain");
+  const [scopeValue, setScopeValue] = useState("");
+  const [scopeDisposition, setScopeDisposition] =
+    useState<ScopeDisposition>("in_scope");
+  const [scopeErrors, setScopeErrors] = useState<ScopeFormErrors>({});
+  const [scopeSubmitError, setScopeSubmitError] = useState<string | null>(null);
+  const [pendingScope, setPendingScope] = useState<PendingScopeEntry[]>([]);
+  const [savedScope, setSavedScope] = useState<ScopeEntry[]>([]);
+  const [editingScope, setEditingScope] = useState<PendingScopeEntry | null>(null);
   const mutation = useCreateEngagement();
   const authMutation = useUploadAuthorization();
+  const addMutation = useAddScope();
+
+  const hasInScope =
+    pendingScope.some((entry) => entry.disposition === "in_scope") ||
+    savedScope.some((entry) => entry.disposition === "in_scope");
 
   function requestClose(): void {
     const formBlank = name.trim() === "" && client.trim() === "";
     const authBlank =
       authFile === null && authUrl.trim() === "" && authText.trim() === "";
-    if (draft === null && formBlank && authBlank) {
+    if (draft === null && formBlank && authBlank && pendingScope.length === 0) {
       onClose();
       return;
     }
@@ -494,6 +587,360 @@ function CreateEngagementWizardContent({
     );
   }
 
+  function handleScopeEntryAdd(): void {
+    const value = scopeValue.trim();
+    const nextErrors: ScopeFormErrors = {};
+    const isEditingEntry = (entry: PendingScopeEntry): boolean =>
+      editingScope !== null &&
+      entry.kind === editingScope.kind &&
+      entry.value === editingScope.value &&
+      entry.disposition === editingScope.disposition;
+    const duplicate =
+      pendingScope.some(
+        (entry) =>
+          !isEditingEntry(entry) &&
+          entry.kind === scopeKind &&
+          entry.value === value &&
+          entry.disposition === scopeDisposition,
+      ) ||
+      savedScope.some(
+        (entry) =>
+          entry.kind === scopeKind &&
+          entry.value === value &&
+          entry.disposition === scopeDisposition,
+      );
+
+    if (value === "") {
+      nextErrors.value = "La valeur est requise.";
+    } else if (/\s/.test(value)) {
+      nextErrors.value = "La valeur ne doit pas contenir d'espaces.";
+    } else if (scopeKind === "cidr" && !value.includes("/")) {
+      nextErrors.value = "Une entrée CIDR doit contenir un « / ».";
+    } else if (duplicate) {
+      nextErrors.value = "Cette entrée existe déjà.";
+    }
+
+    setScopeErrors(nextErrors);
+    if (Object.keys(nextErrors).length > 0) {
+      return;
+    }
+
+    if (editingScope !== null) {
+      setPendingScope((current) =>
+        current.map((entry) =>
+          isEditingEntry(entry)
+            ? { kind: scopeKind, value, disposition: scopeDisposition }
+            : entry,
+        ),
+      );
+      setEditingScope(null);
+    } else {
+      setPendingScope((current) => [
+        ...current,
+        { kind: scopeKind, value, disposition: scopeDisposition },
+      ]);
+    }
+    setScopeValue("");
+    setScopeSubmitError(null);
+  }
+
+  function handleScopeEntryEdit(target: PendingScopeEntry): void {
+    setEditingScope(target);
+    setScopeKind(target.kind);
+    setScopeValue(target.value);
+    setScopeDisposition(target.disposition);
+    setScopeErrors({});
+    setScopeSubmitError(null);
+  }
+
+  function handleScopeEntryDelete(target: PendingScopeEntry): void {
+    setPendingScope((current) =>
+      current.filter(
+        (entry) =>
+          !(
+            entry.kind === target.kind &&
+            entry.value === target.value &&
+            entry.disposition === target.disposition
+          ),
+      ),
+    );
+    if (
+      editingScope !== null &&
+      editingScope.kind === target.kind &&
+      editingScope.value === target.value &&
+      editingScope.disposition === target.disposition
+    ) {
+      setEditingScope(null);
+    }
+    setScopeSubmitError(null);
+  }
+
+  function cancelScopeEdit(): void {
+    setEditingScope(null);
+    setScopeValue("");
+    setScopeErrors({});
+    setScopeSubmitError(null);
+  }
+
+  async function handleScopeSubmit(): Promise<void> {
+    if (draft === null) {
+      return;
+    }
+    if (editingScope !== null) {
+      setScopeSubmitError(
+        "Terminez ou annulez la modification en cours avant de valider le scope.",
+      );
+      return;
+    }
+    setScopeSubmitError(null);
+    if (pendingScope.length === 0) {
+      setStep(3);
+      return;
+    }
+
+    const queue = [...pendingScope];
+    for (const entry of queue) {
+      try {
+        const saved = await addMutation.mutateAsync({
+          engagementId: draft.id,
+          input: {
+            kind: entry.kind,
+            value: entry.value,
+            disposition: entry.disposition,
+          },
+        });
+        setSavedScope((current) => [...current, saved]);
+        setPendingScope((current) =>
+          current.filter(
+            (item) =>
+              !(
+                item.kind === entry.kind &&
+                item.value === entry.value &&
+                item.disposition === entry.disposition
+              ),
+          ),
+        );
+      } catch (error) {
+        setScopeSubmitError(scopeErrorMessage(error));
+        return;
+      }
+    }
+    setStep(3);
+  }
+
+  function renderScope(): JSX.Element {
+    const isSaving = addMutation.isPending;
+    return (
+      <section
+        className={styles.scope}
+        aria-label="Scope de l'engagement"
+        aria-busy={isSaving}
+      >
+        {scopeSubmitError !== null ? (
+          <p className={styles.submitError} role="alert">
+            {scopeSubmitError}
+          </p>
+        ) : null}
+
+        <form
+          id={scopeFormId}
+          className={styles.scopeForm}
+          onSubmit={(event) => {
+            event.preventDefault();
+            handleScopeEntryAdd();
+          }}
+        >
+          <div className={styles.scopeGrid}>
+            <Field label="Type" htmlFor={scopeKindId} required>
+              <Select
+                id={scopeKindId}
+                value={scopeKind}
+                onChange={(event) =>
+                  setScopeKind(event.target.value as ScopeKind)
+                }
+                disabled={isSaving}
+              >
+                {SCOPE_KIND_OPTIONS.map((option) => (
+                  <option key={option.kind} value={option.kind}>
+                    {option.label}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+
+            <Field
+              label="Valeur"
+              htmlFor={scopeValueId}
+              required
+              error={scopeErrors.value}
+            >
+              <Input
+                id={scopeValueId}
+                value={scopeValue}
+                onChange={(event) => {
+                  setScopeValue(event.target.value);
+                  setScopeErrors({});
+                }}
+                invalid={scopeErrors.value !== undefined}
+                aria-describedby={
+                  scopeErrors.value !== undefined
+                    ? `${scopeValueId}-error`
+                    : undefined
+                }
+                autoComplete="off"
+                maxLength={500}
+                disabled={isSaving}
+              />
+            </Field>
+
+            <Field label="Disposition" htmlFor={scopeDispositionId} required>
+              <Select
+                id={scopeDispositionId}
+                value={scopeDisposition}
+                onChange={(event) =>
+                  setScopeDisposition(
+                    event.target.value as ScopeDisposition,
+                  )
+                }
+                disabled={isSaving}
+              >
+                {SCOPE_DISPOSITION_OPTIONS.map((option) => (
+                  <option key={option.disposition} value={option.disposition}>
+                    {option.label}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+          </div>
+
+          <div className={styles.scopeFormActions}>
+            {editingScope !== null ? (
+              <Button
+                type="button"
+                variant="secondary"
+                onClick={cancelScopeEdit}
+                disabled={isSaving}
+              >
+                Annuler la modification
+              </Button>
+            ) : null}
+            <Button type="submit" variant="secondary" disabled={isSaving}>
+              {editingScope !== null ? "Mettre à jour" : "Ajouter à la liste"}
+            </Button>
+          </div>
+        </form>
+
+        <p
+          className={
+            hasInScope
+              ? styles.scopeRequirementOk
+              : styles.scopeRequirement
+          }
+          role="status"
+        >
+          {hasInScope
+            ? "Au moins une entrée in_scope est présente."
+            : "Ajoutez au moins une entrée in_scope pour continuer."}
+        </p>
+
+        {pendingScope.length === 0 && savedScope.length === 0 ? (
+          <p className={styles.scopeEmpty}>
+            Aucune entrée de scope pour le moment.
+          </p>
+        ) : (
+          <div className={styles.scopeTableWrapper}>
+            <table className={styles.scopeTable}>
+              <caption className={styles.srOnly}>Entrées de scope</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Type</th>
+                  <th scope="col">Valeur</th>
+                  <th scope="col">Disposition</th>
+                  <th scope="col">État</th>
+                  <th scope="col">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {pendingScope.map((entry) => (
+                  <tr
+                    key={`pending-${entry.kind}-${entry.value}-${entry.disposition}`}
+                    className={styles.scopeRowPending}
+                  >
+                    <td>
+                      <Badge variant="neutral">
+                        {SCOPE_KIND_LABELS[entry.kind]}
+                      </Badge>
+                    </td>
+                    <td className={styles.scopeValue}>{entry.value}</td>
+                    <td>
+                      <Badge
+                        variant={SCOPE_DISPOSITION_BADGE[entry.disposition]}
+                      >
+                        {SCOPE_DISPOSITION_LABELS[entry.disposition]}
+                      </Badge>
+                    </td>
+                    <td>
+                      <span className={styles.scopeStatePending}>
+                        À envoyer
+                      </span>
+                    </td>
+                    <td>
+                      <div className={styles.scopeActions}>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => handleScopeEntryEdit(entry)}
+                          disabled={isSaving}
+                          aria-label={`Modifier l'entrée ${entry.value}`}
+                        >
+                          Modifier
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="danger"
+                          onClick={() => handleScopeEntryDelete(entry)}
+                          disabled={isSaving}
+                          aria-label={`Supprimer l'entrée ${entry.value}`}
+                        >
+                          Supprimer
+                        </Button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+                {savedScope.map((entry) => (
+                  <tr key={`saved-${entry.id}`} className={styles.scopeRowSaved}>
+                    <td>
+                      <Badge variant="neutral">
+                        {SCOPE_KIND_LABELS[entry.kind]}
+                      </Badge>
+                    </td>
+                    <td className={styles.scopeValue}>{entry.value}</td>
+                    <td>
+                      <Badge
+                        variant={SCOPE_DISPOSITION_BADGE[entry.disposition]}
+                      >
+                        {SCOPE_DISPOSITION_LABELS[entry.disposition]}
+                      </Badge>
+                    </td>
+                    <td>
+                      <span className={styles.scopeStateSaved}>Enregistrée</span>
+                    </td>
+                    <td>
+                      <span className={styles.scopeActionsEmpty}>—</span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+    );
+  }
+
   function renderPanel(): JSX.Element {
     return (
       <section className={styles.panel} aria-label={STEPS[step]}>
@@ -559,6 +1006,47 @@ function CreateEngagementWizardContent({
       );
     }
 
+    if (step === 2) {
+      const isSaving = addMutation.isPending;
+      return (
+        <>
+          <Button
+            variant="secondary"
+            type="button"
+            onClick={requestClose}
+            disabled={isSaving}
+          >
+            Annuler
+          </Button>
+          <Button
+            variant="secondary"
+            type="button"
+            onClick={() => setStep(1)}
+            disabled={isSaving}
+          >
+            Précédent
+          </Button>
+          {pendingScope.length === 0 ? (
+            <Button
+              type="button"
+              onClick={() => setStep(3)}
+              disabled={!hasInScope || isSaving || editingScope !== null}
+            >
+              Suivant
+            </Button>
+          ) : (
+            <Button
+              type="button"
+              onClick={() => void handleScopeSubmit()}
+              disabled={!hasInScope || isSaving || editingScope !== null}
+            >
+              {isSaving ? "Enregistrement…" : "Valider le scope"}
+            </Button>
+          )}
+        </>
+      );
+    }
+
     const isLastStep = step === STEPS.length - 1;
     return (
       <>
@@ -609,7 +1097,13 @@ function CreateEngagementWizardContent({
             })}
           </ol>
 
-          {step === 0 ? renderIdentity() : step === 1 ? renderAuthorization() : renderPanel()}
+          {step === 0
+            ? renderIdentity()
+            : step === 1
+              ? renderAuthorization()
+              : step === 2
+                ? renderScope()
+                : renderPanel()}
 
           {closeConfirm ? (
             <div

@@ -291,3 +291,153 @@
 .recapHash {
   font-family: var(--font-mono);
 }
+
+.scope {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.scopeForm {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px 14px;
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.scopeGrid {
+  display: grid;
+  grid-template-columns: minmax(120px, 0.8fr) minmax(180px, 1.6fr) minmax(130px, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+
+.scopeFormActions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.scopeRequirement,
+.scopeRequirementOk {
+  margin: 0;
+  padding: 8px 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.scopeRequirement {
+  color: var(--danger);
+  border-color: var(--danger);
+}
+
+.scopeRequirementOk {
+  color: var(--text-muted);
+  border-left: 2px solid var(--accent);
+}
+
+.scopeEmpty {
+  margin: 0;
+  padding: 14px;
+  color: var(--text-muted);
+  font-size: 12px;
+  text-align: center;
+  background: var(--bg-inset);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius);
+}
+
+.scopeTableWrapper {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.scopeTable {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.scopeTable th,
+.scopeTable td {
+  padding: 8px 10px;
+  text-align: left;
+  vertical-align: middle;
+  border-bottom: 1px solid var(--border);
+}
+
+.scopeTable th {
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+  background: var(--bg-inset);
+}
+
+.scopeTable tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.scopeRowPending {
+  background: var(--bg-elevated);
+}
+
+.scopeRowSaved {
+  background: transparent;
+}
+
+.scopeValue {
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+.scopeActions {
+  display: flex;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.scopeActionsEmpty {
+  color: var(--text-muted);
+}
+
+.scopeStatePending,
+.scopeStateSaved {
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.scopeStatePending {
+  color: var(--accent);
+}
+
+.scopeStateSaved {
+  color: var(--text-muted);
+}
+
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+@media (max-width: 640px) {
+  .scopeGrid {
+    grid-template-columns: 1fr;
+  }
+}
