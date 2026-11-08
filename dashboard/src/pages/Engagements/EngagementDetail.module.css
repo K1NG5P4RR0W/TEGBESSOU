@@ -115,6 +115,13 @@
   line-height: 1.5;
 }
 
+.inlineError {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
 .hash {
   font-family: var(--font-mono);
   font-size: 11px;

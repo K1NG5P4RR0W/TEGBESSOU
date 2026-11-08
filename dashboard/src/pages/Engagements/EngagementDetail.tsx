@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { ArrowLeft, ShieldAlert, ShieldCheck } from "lucide-react";
+import { ArrowLeft, RotateCw, ShieldAlert, ShieldCheck } from "lucide-react";
 import { ApiError } from "../../api/client";
 import type {
   AuthorizationSourceKind,
@@ -290,9 +290,21 @@ export function EngagementDetail(): JSX.Element {
         ) : authorizationLoading ? (
           <p className={styles.note}>Chargement de l'autorisation…</p>
         ) : authorizationUnavailable ? (
-          <p className={styles.errorText} role="alert">
-            Impossible de charger les détails de l'autorisation.
-          </p>
+          <div className={styles.inlineError}>
+            <p className={styles.errorText} role="alert">
+              Impossible de charger les détails de l'autorisation.
+            </p>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              onClick={() => void authorizationQuery.refetch()}
+              disabled={authorizationQuery.isFetching}
+            >
+              <RotateCw size={14} aria-hidden="true" />
+              {authorizationQuery.isFetching ? "Chargement…" : "Réessayer"}
+            </Button>
+          </div>
         ) : (
           <p className={styles.note}>
             Aucune autorisation enregistrée. L'activation restera bloquée tant que ce
@@ -308,9 +320,21 @@ export function EngagementDetail(): JSX.Element {
         {scopeQuery.isPending ? (
           <p className={styles.note}>Chargement du scope…</p>
         ) : scopeQuery.isError ? (
-          <p className={styles.errorText} role="alert">
-            Impossible de charger le scope.
-          </p>
+          <div className={styles.inlineError}>
+            <p className={styles.errorText} role="alert">
+              Impossible de charger le scope.
+            </p>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              onClick={() => void scopeQuery.refetch()}
+              disabled={scopeQuery.isFetching}
+            >
+              <RotateCw size={14} aria-hidden="true" />
+              {scopeQuery.isFetching ? "Chargement…" : "Réessayer"}
+            </Button>
+          </div>
         ) : scope.length > 0 ? (
           <div className={styles.scopeTableWrapper}>
             <table className={styles.scopeTable}>
