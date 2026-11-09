@@ -17,6 +17,11 @@ const FOCUSABLE =
 export function Modal({ open, title, onClose, children, footer }: ModalProps): JSX.Element | null {
   const titleId = useId();
   const dialogRef = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
 
   useEffect(() => {
     if (!open) {
@@ -30,7 +35,7 @@ export function Modal({ open, title, onClose, children, footer }: ModalProps): J
     function handleKeyDown(event: KeyboardEvent): void {
       if (event.key === "Escape") {
         event.preventDefault();
-        onClose();
+        onCloseRef.current();
         return;
       }
       if (event.key !== "Tab" || dialog === null) {
@@ -63,7 +68,7 @@ export function Modal({ open, title, onClose, children, footer }: ModalProps): J
         previouslyFocused.focus();
       }
     };
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) {
     return null;

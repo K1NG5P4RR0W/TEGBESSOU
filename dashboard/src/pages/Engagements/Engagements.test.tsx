@@ -22,6 +22,24 @@ vi.mock("../../hooks/useEngagements", () => ({
     error: null,
     reset: vi.fn(),
   })),
+  useUploadAuthorization: vi.fn(() => ({
+    mutateAsync: vi.fn(),
+    isPending: false,
+    error: null,
+    reset: vi.fn(),
+  })),
+  useAddScope: vi.fn(() => ({
+    mutateAsync: vi.fn(),
+    isPending: false,
+    error: null,
+    reset: vi.fn(),
+  })),
+  useActivateEngagement: vi.fn(() => ({
+    mutateAsync: vi.fn(),
+    isPending: false,
+    error: null,
+    reset: vi.fn(),
+  })),
 }));
 
 const engagements: Engagement[] = [
@@ -96,6 +114,17 @@ describe("Engagements", () => {
     mockQuery({ data: [] });
     renderPage();
     expect(screen.getByText("Aucun engagement")).toBeTruthy();
+  });
+
+  it("ouvre le parcours de création depuis la liste", async () => {
+    const user = userEvent.setup();
+    mockQuery({ data: engagements });
+    renderPage();
+
+    await user.click(screen.getByRole("button", { name: /Nouvel engagement/ }));
+
+    expect(screen.getByRole("dialog", { name: "Nouvel engagement" })).toBeTruthy();
+    expect(screen.getByText("Identité")).toBeTruthy();
   });
 
   it("affiche une erreur API avec son détail", () => {
