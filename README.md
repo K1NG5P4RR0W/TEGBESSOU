@@ -46,8 +46,27 @@ Foundations (data model + auth + guards) and engagement mechanics are in place.
 The React dashboard lives in `dashboard/` and talks only to real API
 contracts. Authentication uses the JWT access/refresh flow; the frontend
 mirrors backend RBAC (`viewer`, `analyst`, `lead`, `admin`) while the API
-remains the authority. The Engagements flow is functional end to end: list,
-filter, create (lead and above), and detail.
+remains the authority. The mirror grants `activateEngagement` to `lead`.
+
+The Engagements flow is functional end to end: list, filter, create (lead and
+above), and detail. Creation is a four-step wizard:
+
+1. **Identité** — creates the draft engagement through the API.
+2. **Autorisation** — a SoW document (PDF/PNG/JPG, up to 10 MB), a program
+   URL, or the rules text, uploaded as multipart.
+3. **Scope** — domain/IP/CIDR/contract entries with an `in_scope`,
+   `out_of_scope`, or `exclusion` disposition, staged as an editable local
+   list before submission.
+4. **Activation** — recap, activation call, and redirect to the detail page.
+   The step surfaces API `400`, `403`, and `409` errors without navigating.
+
+The detail screen reads and displays the authorization state and the scope
+entries, and offers an **Activer** action for a draft when the current user
+holds the lead permission. The gateway exposes authenticated read endpoints
+for these resources: `GET /engagements/{id}/authorization` returns
+`source_kind`, `content_hash`, and `has_file` (or `404` when no authorization
+is recorded), and `GET /engagements/{id}/scope` returns the scope entries.
+Existing write endpoints are unchanged.
 
 The application shell provides a persistent sidebar with seven entries:
 
@@ -63,7 +82,8 @@ Shell routes:
 
 | Route | Status |
 | --- | --- |
-| `/engagements`, `/engagements/:id` | Functional (list, create, detail) |
+| `/engagements` | Functional (list, filter, create wizard) |
+| `/engagements/:id` | Functional (detail, authorization, scope, activation) |
 | `/cockpit` | Stub |
 | `/findings` | Stub |
 | `/reports` | Stub |
@@ -87,7 +107,10 @@ Verify the dashboard locally:
 
     cd dashboard && npm run typecheck && npm run lint && npm run test
 
-The frontend test suite currently runs 38 tests.
+The frontend test suite currently runs 58 tests across 11 files, all passing,
+with `npm run typecheck` and `npm run lint` clean. The suite mocks the API and
+covers the full creation journey (including `400`, `403`, and `409` error
+paths) plus non-regression for the engagement list and detail views.
 
 ## License
 
