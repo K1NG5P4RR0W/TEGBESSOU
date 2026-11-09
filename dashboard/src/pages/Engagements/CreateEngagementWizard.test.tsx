@@ -211,4 +211,20 @@ describe("CreateEngagementWizard", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("déjà activé");
     expect(screen.getByTestId("location").textContent).toBe("/engagements");
   });
+
+  it("affiche l'erreur 403 d'activation sans naviguer", async () => {
+    vi.mocked(activateEngagement).mockRejectedValue(new ApiError(403, "forbidden"));
+    const user = userEvent.setup();
+    renderWizard();
+
+    await fillIdentity(user);
+    await fillAuthorization(user);
+    await fillScope(user);
+    await user.click(screen.getByRole("button", { name: "Activer l'engagement" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Votre rôle ne permet pas d'activer cet engagement (lead requis).",
+    );
+    expect(screen.getByTestId("location").textContent).toBe("/engagements");
+  });
 });
