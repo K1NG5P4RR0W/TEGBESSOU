@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { ArrowLeft, RotateCw, ShieldAlert, ShieldCheck } from "lucide-react";
+import { ArrowLeft, Gauge, RotateCw, ShieldAlert, ShieldCheck } from "lucide-react";
 import { ApiError } from "../../api/client";
 import type {
   AuthorizationSourceKind,
@@ -22,14 +22,7 @@ import {
 } from "../../hooks/useEngagements";
 import { MODE_LABELS, phaseLabel, shortId, statusLabel } from "../../lib/format";
 import styles from "./EngagementDetail.module.css";
-
-const PHASES = [
-  { id: "recon", label: "Reconnaissance" },
-  { id: "scan", label: "Scan" },
-  { id: "exploit", label: "Exploitation" },
-  { id: "analyse", label: "Analyse" },
-  { id: "report", label: "Rapport" },
-];
+import { PhaseProgress } from "./PhaseProgress";
 
 const SOURCE_LABELS: Record<AuthorizationSourceKind, string> = {
   sow: "SoW (PDF, PNG, JPG)",
@@ -79,31 +72,6 @@ function activationErrorMessage(error: unknown): string {
     }
   }
   return "L'activation a échoué. Vérifiez la connexion à la gateway.";
-}
-
-function PhaseProgress({ currentPhase }: { currentPhase: string | null }): JSX.Element {
-  const normalized = currentPhase?.toLowerCase() ?? "";
-  const currentIndex = PHASES.findIndex(
-    (phase) => phase.id === normalized || (phase.id === "analyse" && normalized === "analysis"),
-  );
-
-  return (
-    <ol className={styles.phases} aria-label="Phases de l'engagement">
-      {PHASES.map((phase, index) => {
-        const isCurrent = index === currentIndex;
-        return (
-          <li
-            key={phase.id}
-            className={`${styles.phaseStep} ${isCurrent ? styles.current : styles.upcoming}`}
-            aria-current={isCurrent ? "step" : undefined}
-          >
-            <span className={styles.phaseDot} aria-hidden="true" />
-            <span className={styles.phaseText}>{phase.label}</span>
-          </li>
-        );
-      })}
-    </ol>
-  );
 }
 
 export function EngagementDetail(): JSX.Element {
@@ -208,6 +176,10 @@ export function EngagementDetail(): JSX.Element {
         <div className={styles.badges}>
           <Badge variant="neutral">{MODE_LABELS[data.mode]}</Badge>
           <StatusChip status={data.status} />
+          <Link className={styles.cockpitLink} to={`/cockpit/${data.id}`}>
+            <Gauge size={14} aria-hidden="true" />
+            Ouvrir le cockpit
+          </Link>
         </div>
       </header>
 

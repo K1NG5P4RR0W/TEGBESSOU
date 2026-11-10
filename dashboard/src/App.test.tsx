@@ -22,6 +22,29 @@ vi.mock("./auth/AuthProvider", () => ({
 
 vi.mock("./hooks/useEngagements", () => ({
   useEngagements: vi.fn(),
+  useEngagement: vi.fn(() => ({
+    data: undefined,
+    isPending: true,
+    isError: false,
+    error: null,
+    refetch: vi.fn(),
+  })),
+  useAuthorization: vi.fn(() => ({
+    data: undefined,
+    isPending: false,
+    isError: true,
+    error: null,
+    isFetching: false,
+    refetch: vi.fn(),
+  })),
+  useScope: vi.fn(() => ({
+    data: [],
+    isPending: false,
+    isError: false,
+    error: null,
+    isFetching: false,
+    refetch: vi.fn(),
+  })),
   useCreateEngagement: vi.fn(() => ({
     mutateAsync: vi.fn(),
     isPending: false,
@@ -70,6 +93,15 @@ describe("App — routes protégées", () => {
 
     expect(await screen.findByText("Aucun engagement")).toBeTruthy();
     expect(screen.getByRole("navigation", { name: "Navigation principale" })).toBeTruthy();
+  });
+
+  it("rend le sélecteur de cockpit sur /cockpit", async () => {
+    mockAuthenticated();
+    window.history.pushState({}, "", "/cockpit");
+    render(<App />);
+
+    expect(await screen.findByRole("heading", { name: "Cockpit", level: 1 })).toBeTruthy();
+    expect(screen.getByText("Aucun engagement à afficher")).toBeTruthy();
   });
 
   it("rend le PlaceholderPage d'une route stub protégée", async () => {

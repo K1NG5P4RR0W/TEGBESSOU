@@ -7,6 +7,7 @@ import { ThemeProvider } from "./design-system/theme";
 import { Login } from "./pages/Login/Login";
 import { Engagements } from "./pages/Engagements/Engagements";
 import { EngagementDetail } from "./pages/Engagements/EngagementDetail";
+import { Cockpit, CockpitSelector } from "./pages/Cockpit/Cockpit";
 import { AppLayout } from "./pages/_layout/AppLayout";
 import { PlaceholderPage } from "./pages/_stubs/PlaceholderPage";
 
@@ -37,15 +38,8 @@ export function App(): JSX.Element {
                 <Route element={<AppLayout />}>
                   <Route path="/engagements" element={<Engagements />} />
                   <Route path="/engagements/:engagementId" element={<EngagementDetail />} />
-                  <Route
-                    path="/cockpit"
-                    element={
-                      <PlaceholderPage
-                        title="Cockpit"
-                        description="Progression, tâches et findings de l'engagement."
-                      />
-                    }
-                  />
+                  <Route path="/cockpit" element={<CockpitSelector />} />
+                  <Route path="/cockpit/:engagementId" element={<Cockpit />} />
                   <Route
                     path="/findings"
                     element={

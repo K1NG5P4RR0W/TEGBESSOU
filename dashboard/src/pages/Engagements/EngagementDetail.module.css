@@ -55,8 +55,31 @@
 .badges {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 10px;
   flex-shrink: 0;
+}
+
+.cockpitLink {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  color: var(--text-muted);
+  font-size: 11px;
+  text-decoration: none;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.cockpitLink:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.cockpitLink:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
 }
 
 .card {
@@ -192,56 +215,6 @@
 
 .unauthorized {
   color: var(--sev-medium-fg);
-}
-
-.phases {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin: 0;
-  padding: 12px 0 0;
-  list-style: none;
-  border-top: 1px solid var(--border);
-}
-
-.phaseStep {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--text-muted);
-  font-size: 11px;
-}
-
-.phaseDot {
-  width: 6px;
-  height: 6px;
-  flex-shrink: 0;
-  border: 1px solid currentColor;
-  border-radius: 50%;
-  background: transparent;
-}
-
-.done {
-  color: var(--text-muted);
-}
-
-.done .phaseDot {
-  background: currentColor;
-}
-
-.current {
-  color: var(--accent);
-  font-weight: 500;
-}
-
-.current .phaseDot {
-  background: currentColor;
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
-}
-
-.upcoming {
-  color: var(--text-muted);
-  opacity: 0.65;
 }
 
 .callout {

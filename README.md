@@ -84,16 +84,21 @@ Shell routes:
 | --- | --- |
 | `/engagements` | Functional (list, filter, create wizard) |
 | `/engagements/:id` | Functional (detail, authorization, scope, activation) |
-| `/cockpit` | Stub |
+| `/cockpit` | Functional (engagement selector) |
+| `/cockpit/:id` | Functional skeleton (header, authorization/scope summary, phases, findings placeholder) |
 | `/findings` | Stub |
 | `/reports` | Stub |
 | `/knowledge` | Stub |
 | `/admin` | Stub |
 | `/settings` | Stub |
 
-Only the Engagements flow is functional at this stage. Stub screens display
-"Cette section sera disponible dans une prochaine version." No functionality
-is implied for these routes yet.
+The Engagements flow is functional end to end. The cockpit is a read-only
+skeleton built on the same contracts: it shows the engagement header, the
+authorization state, scope counts by disposition, and the phase stepper.
+Findings are not exposed by the gateway yet, so the cockpit shows an explicit
+"Non disponible" placeholder instead of invented data. The remaining stub
+screens display "Cette section sera disponible dans une prochaine version." No
+functionality is implied for those routes yet.
 
 Where things live:
 
@@ -102,6 +107,15 @@ Where things live:
 - `dashboard/src/lib/nav.ts` — navigation registry (route, icon, label).
 - `dashboard/src/api/` and `dashboard/src/hooks/` — HTTP client and TanStack Query hooks.
 - `dashboard/src/design-system/` — shared components and design tokens.
+
+Run the dashboard in development:
+
+    cd dashboard && npm run dev
+
+Vite serves `http://127.0.0.1:5173` and proxies `/api/*` to the gateway
+(`http://127.0.0.1:8001`, prefix stripped), so no CORS setup is needed and
+front routes such as `/engagements` never collide with API paths. Builds still
+target `http://127.0.0.1:8001` directly.
 
 Verify the dashboard locally:
 
