@@ -78,7 +78,8 @@ The application shell provides a persistent sidebar with seven entries:
 - Administration
 - Paramètres
 
-Shell routes:
+Shell routes (all behind the authentication guard; an anonymous visitor is
+redirected to `/login`):
 
 | Route | Status |
 | --- | --- |
@@ -92,12 +93,21 @@ Shell routes:
 | `/admin` | Stub |
 | `/settings` | Stub |
 
-The Engagements flow is functional end to end. The cockpit is a read-only
-skeleton built on the same contracts: it shows the engagement header, the
-authorization state, scope counts by disposition, and the phase stepper.
-Findings are not exposed by the gateway yet, so the cockpit shows an explicit
-"Non disponible" placeholder instead of invented data. The remaining stub
-screens display "Cette section sera disponible dans une prochaine version." No
+The Engagements flow is functional end to end. `/cockpit` lists the engagements
+available to the current user with links to their cockpit; it shows a loading
+skeleton, a retryable error state (`403` reads "Accès refusé"), and an empty
+state pointing back to Engagements.
+
+`/cockpit/:id` is a read-only cockpit skeleton built on the same contracts. The
+header shows the name, short identifier, mode, status, and current phase; the
+summary card reuses the same phase stepper as the engagement detail; the
+authorization card shows the source kind, content hash, and file flag (or
+"Requise" when none is recorded); and the scope card counts entries by
+disposition. A loading skeleton covers the initial fetch, `404` renders
+"Engagement introuvable", and `403` renders "Accès refusé" with retry. Findings
+are not exposed by the gateway yet, so the cockpit shows an explicit
+"Non disponible" badge instead of invented data. The remaining stub screens
+display "Cette section sera disponible dans une prochaine version." No
 functionality is implied for those routes yet.
 
 Where things live:
@@ -121,7 +131,7 @@ Verify the dashboard locally:
 
     cd dashboard && npm run typecheck && npm run lint && npm run test
 
-The frontend test suite currently runs 58 tests across 11 files, all passing,
+The frontend test suite currently runs 71 tests across 12 files, all passing,
 with `npm run typecheck` and `npm run lint` clean. The suite mocks the API and
 covers the full creation journey (including `400`, `403`, and `409` error
 paths) plus non-regression for the engagement list and detail views.

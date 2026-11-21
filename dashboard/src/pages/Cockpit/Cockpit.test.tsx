@@ -63,8 +63,8 @@ function mockDetail(overrides: Record<string, unknown>): void {
   } as unknown as ReturnType<typeof useEngagement>);
 }
 
-function renderAt(path: string): void {
-  render(
+function renderAt(path: string): ReturnType<typeof render> {
+  return render(
     <MemoryRouter initialEntries={[path]}>
       <Routes>
         <Route path="/cockpit" element={<CockpitSelector />} />
@@ -119,9 +119,27 @@ describe("CockpitSelector", () => {
     expect(screen.getByText("Impossible de charger les engagements")).toBeTruthy();
     expect(screen.getByText("gateway indisponible")).toBeTruthy();
   });
+
+  it("affiche le squelette de chargement sans liste pendant le chargement", () => {
+    mockList({ isPending: true });
+    renderAt("/cockpit");
+
+    expect(screen.getByLabelText("Chargement des engagements")).toBeTruthy();
+    expect(
+      screen.queryByRole("list", { name: "Engagements disponibles pour le cockpit" }),
+    ).toBeNull();
+  });
 });
 
 describe("Cockpit", () => {
+  it("affiche le squelette de chargement sans en-tête pendant le chargement", () => {
+    mockDetail({ isPending: true });
+    const { container } = renderAt(`/cockpit/${engagement.id}`);
+
+    expect(container.querySelectorAll("span[aria-hidden='true']").length).toBeGreaterThan(0);
+    expect(screen.queryByRole("heading", { level: 1 })).toBeNull();
+  });
+
   it("charge et affiche l'en-tête de l'engagement", () => {
     mockDetail({ data: engagement });
     renderAt(`/cockpit/${engagement.id}`);

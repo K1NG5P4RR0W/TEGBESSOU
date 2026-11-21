@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReactNode } from "react";
 import { render, screen, waitFor } from "@testing-library/react";
-import { useEngagements } from "./hooks/useEngagements";
+import type { Engagement } from "./api/types";
+import { useEngagement, useEngagements } from "./hooks/useEngagements";
 import { App } from "./App";
 
 const authState = vi.hoisted(() => ({
@@ -63,6 +64,15 @@ function mockAuthenticated(): void {
   authState.user = { id: "user-1", role: "lead", email: "lead@example.com" };
 }
 
+const cockpitEngagement: Engagement = {
+  id: "7f9c1d2e-0000-4000-8000-000000000001",
+  name: "Audit Alpha",
+  mode: "pentest",
+  status: "active",
+  current_phase: "scan",
+  has_authorization: true,
+};
+
 beforeEach(() => {
   mockAnonymous();
   vi.mocked(useEngagements).mockReturnValue({
@@ -102,6 +112,25 @@ describe("App — routes protégées", () => {
 
     expect(await screen.findByRole("heading", { name: "Cockpit", level: 1 })).toBeTruthy();
     expect(screen.getByText("Aucun engagement à afficher")).toBeTruthy();
+  });
+
+  it("rend le cockpit d'un engagement sous la route protégée /cockpit/:id", async () => {
+    mockAuthenticated();
+    vi.mocked(useEngagement).mockReturnValueOnce({
+      data: cockpitEngagement,
+      isPending: false,
+      isError: false,
+      error: null,
+      refetch: vi.fn(),
+    } as unknown as ReturnType<typeof useEngagement>);
+    window.history.pushState({}, "", `/cockpit/${cockpitEngagement.id}`);
+    render(<App />);
+
+    expect(
+      await screen.findByRole("heading", { name: "Audit Alpha", level: 1 }),
+    ).toBeTruthy();
+    expect(screen.getByRole("navigation", { name: "Navigation principale" })).toBeTruthy();
+    expect(window.location.pathname).toBe(`/cockpit/${cockpitEngagement.id}`);
   });
 
   it("rend le PlaceholderPage d'une route stub protégée", async () => {

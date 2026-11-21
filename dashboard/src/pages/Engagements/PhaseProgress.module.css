@@ -25,12 +25,13 @@
   background: transparent;
 }
 
-.done {
+.completed {
   color: var(--text-muted);
 }
 
-.done .phaseDot {
-  background: currentColor;
+.completed .phaseDot {
+  background: var(--text-muted);
+  border-color: var(--text-muted);
 }
 
 .current {

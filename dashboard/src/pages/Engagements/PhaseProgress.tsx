@@ -22,10 +22,16 @@ export function PhaseProgress({
     <ol className={styles.phases} aria-label="Phases de l'engagement">
       {PHASES.map((phase, index) => {
         const isCurrent = index === currentIndex;
+        const isCompleted = currentIndex > 0 && index < currentIndex;
+        const stateClass = isCurrent
+          ? styles.current
+          : isCompleted
+            ? styles.completed
+            : styles.upcoming;
         return (
           <li
             key={phase.id}
-            className={`${styles.phaseStep} ${isCurrent ? styles.current : styles.upcoming}`}
+            className={`${styles.phaseStep} ${stateClass}`}
             aria-current={isCurrent ? "step" : undefined}
           >
             <span className={styles.phaseDot} aria-hidden="true" />
