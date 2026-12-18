@@ -12,6 +12,7 @@ from typing import Any
 from fastapi import FastAPI, Response
 from sqlalchemy import text
 
+from app.api.admin import router as admin_router
 from app.api.auth import router as auth_router
 from app.api.engagements import router as engagements_router
 from app.api.tasks import router as tasks_router
@@ -39,6 +40,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(title="TEGBESSOU API Gateway", version="0.3.0", lifespan=lifespan)
 app.include_router(auth_router)
 app.include_router(users_router)
+app.include_router(admin_router)
 app.include_router(engagements_router)
 app.include_router(tasks_router)
 

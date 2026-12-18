@@ -63,7 +63,13 @@ def pg_host(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
 async def engine(pg_host: str) -> AsyncIterator[AsyncEngine]:
     eng = create_async_engine(f"postgresql+asyncpg://postgres@/tegbessou_test?host={pg_host}")
     async with eng.begin() as conn:
+        await conn.execute(
+            text("ALTER TABLE audit_log DISABLE TRIGGER audit_log_no_truncate_trg")
+        )
         await conn.execute(text("TRUNCATE audit_log, engagements, users RESTART IDENTITY CASCADE"))
+        await conn.execute(
+            text("ALTER TABLE audit_log ENABLE TRIGGER audit_log_no_truncate_trg")
+        )
     yield eng
     await eng.dispose()
 
