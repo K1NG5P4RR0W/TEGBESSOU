@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
+from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
@@ -22,7 +23,8 @@ from sqlalchemy import (
     UniqueConstraint,
     text,
 )
-from sqlalchemy.dialects.postgresql import BYTEA, JSONB, TIMESTAMP, UUID
+from sqlalchemy.dialects.postgresql import BYTEA, JSONB, TIMESTAMP, TSRANGE, UUID
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base
@@ -170,9 +172,7 @@ class TrafficConfig(Base):
     max_rps: Mapped[Decimal] = mapped_column(Numeric, server_default=text("5"))
     max_concurrency: Mapped[int] = mapped_column(Integer, server_default=text("3"))
     delay_ms: Mapped[int] = mapped_column(Integer, server_default=text("0"))
-    allowed_window: Mapped[str | None] = mapped_column(
-        Text, nullable=True
-    )  # TSRANGE, manipulé en SQL
+    allowed_window: Mapped[Any | None] = mapped_column(TSRANGE, nullable=True)
 
 
 class CustomHeader(Base):
@@ -248,3 +248,274 @@ class LLMUsage(Base):
     output_tokens: Mapped[int] = mapped_column(Integer)
     cost_usd: Mapped[Decimal] = mapped_column(Numeric)
     ts: Mapped[dt.datetime] = mapped_column(TIMESTAMP(timezone=True), server_default=text("now()"))
+
+
+@dataclass(frozen=True)
+class ModuleSeed:
+    id: str
+    agent: str
+    title: str
+    ordering: int
+    version: str
+    enabled_by_default: bool
+    config_json: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class SeedSummary:
+    inserted: int
+    updated: int
+    unchanged: int
+
+
+RECON_MODULE_SEEDS: tuple[ModuleSeed, ...] = (
+    ModuleSeed(
+        id="recon.m01_osint",
+        agent="recon",
+        title="OSINT et intelligence organisationnelle (passif)",
+        ordering=10,
+        version="2026.08",
+        enabled_by_default=True,
+        config_json={
+            "tools": [
+                "whois",
+                "rdap",
+                "amass-intel",
+                "crt.sh",
+                "censys",
+                "github-subdomains",
+                "gitdorker",
+                "githound",
+            ],
+            "llm_step": True,
+            "produces": ["asset.domain", "asset.ip", "asset.asn", "asset.organization"],
+            "guards": ["scope", "rate_limit"],
+            "requires_mode": ["pentest", "bug_bounty", "ctf"],
+        },
+    ),
+    ModuleSeed(
+        id="recon.m02_subdomains",
+        agent="recon",
+        title="Enumeration de sous-domaines (multi-source)",
+        ordering=20,
+        version="2026.08",
+        enabled_by_default=True,
+        config_json={
+            "tools": [
+                "subfinder",
+                "amass",
+                "assetfinder",
+                "findomain",
+                "chaos",
+                "github-subdomains",
+                "crt.sh",
+                "censys",
+                "subdominator",
+                "puredns",
+                "dnsx",
+                "alterx",
+            ],
+            "llm_step": False,
+            "produces": ["asset.subdomain"],
+            "guards": ["scope", "rate_limit"],
+            "requires_mode": ["pentest", "bug_bounty", "ctf"],
+        },
+    ),
+    ModuleSeed(
+        id="recon.m03_origin_ip",
+        agent="recon",
+        title="Decouverte d'infrastructure et IP d'origine",
+        ordering=30,
+        version="2026.08",
+        enabled_by_default=True,
+        config_json={
+            "tools": [
+                "favUp",
+                "favirecon",
+                "favfreak",
+                "originiphunter",
+                "hakoriginfinder",
+                "ffuf",
+            ],
+            "llm_step": False,
+            "produces": ["asset.ip", "asset.port", "asset.vhost"],
+            "guards": ["scope", "rate_limit"],
+            "requires_mode": ["pentest", "bug_bounty", "ctf"],
+        },
+    ),
+    ModuleSeed(
+        id="recon.m04_fingerprint",
+        agent="recon",
+        title="Sondage des hotes vivants et fingerprinting initial",
+        ordering=40,
+        version="2026.08",
+        enabled_by_default=True,
+        config_json={
+            "tools": ["httpx", "gowitness", "aquatone"],
+            "llm_step": False,
+            "produces": ["asset.host", "asset.screenshot"],
+            "guards": ["scope", "rate_limit"],
+            "requires_mode": ["pentest", "bug_bounty", "ctf"],
+        },
+    ),
+    ModuleSeed(
+        id="recon.m05_technologies",
+        agent="recon",
+        title="Identification technologique fine et versions",
+        ordering=50,
+        version="2026.08",
+        enabled_by_default=True,
+        config_json={
+            "tools": ["whatweb", "wappalyzer-cli", "truestack", "favicon-hash"],
+            "llm_step": False,
+            "produces": ["asset.technology"],
+            "guards": ["scope", "rate_limit"],
+            "requires_mode": ["pentest", "bug_bounty", "ctf"],
+        },
+    ),
+    ModuleSeed(
+        id="recon.m06a_cve_local",
+        agent="recon",
+        title="Mapping CVE local deterministe",
+        ordering=60,
+        version="2026.08",
+        enabled_by_default=True,
+        config_json={
+            "tools": [],
+            "llm_step": False,
+            "produces": ["cve.candidate"],
+            "guards": ["scope", "rate_limit"],
+            "requires_mode": ["pentest", "bug_bounty", "ctf"],
+        },
+    ),
+    ModuleSeed(
+        id="recon.m07_js_mining",
+        agent="recon",
+        title="Crawling et analyse du code source des pages (JS mining)",
+        ordering=70,
+        version="2026.08",
+        enabled_by_default=True,
+        config_json={
+            "tools": [
+                "gau",
+                "waybackurls",
+                "katana",
+                "hakrawler",
+                "gospider",
+                "getjs",
+                "linkfinder",
+                "sourcemapper",
+                "secretfinder",
+                "trufflehog",
+                "gf",
+            ],
+            "llm_step": True,
+            "produces": ["asset.endpoint", "asset.param", "finding.candidate.secret"],
+            "guards": ["scope", "rate_limit"],
+            "requires_mode": ["pentest", "bug_bounty", "ctf"],
+        },
+    ),
+    ModuleSeed(
+        id="recon.m08_entry_points",
+        agent="recon",
+        title="Cartographie des points d'entree",
+        ordering=80,
+        version="2026.08",
+        enabled_by_default=True,
+        config_json={
+            "tools": ["arjun", "feroxbuster", "ffuf"],
+            "llm_step": True,
+            "produces": ["asset.endpoint", "asset.param", "asset.entry_point"],
+            "guards": ["scope", "rate_limit"],
+            "requires_mode": ["pentest", "bug_bounty", "ctf"],
+        },
+    ),
+    ModuleSeed(
+        id="recon.m09_dorking",
+        agent="recon",
+        title="Dorking et OSINT cible sur identifiants decouverts",
+        ordering=90,
+        version="2026.08",
+        enabled_by_default=True,
+        config_json={
+            "tools": ["google", "bing", "duckduckgo", "public-leak-indexes"],
+            "llm_step": True,
+            "produces": ["asset.document", "asset.endpoint", "finding.candidate"],
+            "guards": ["scope", "rate_limit", "osint_authorization"],
+            "requires_mode": ["ctf", "pentest", "bug_bounty"],
+        },
+    ),
+)
+
+
+async def seed_module_registry(session: AsyncSession) -> SeedSummary:
+    """Insere/met a jour le registre RECON sans supprimer ni reactiver un module.
+
+    Rejouable : un second appel sans changement ne modifie aucune ligne
+    (updated_at inchange). Le statut administrateur (active/deprecated/disabled)
+    n'est jamais ecrase par le seed.
+    """
+    inserted = 0
+    updated = 0
+    unchanged = 0
+    for seed in RECON_MODULE_SEEDS:
+        existing = await session.get(ModuleRegistry, seed.id)
+        if existing is None:
+            session.add(
+                ModuleRegistry(
+                    id=seed.id,
+                    agent=seed.agent,
+                    title=seed.title,
+                    ordering=seed.ordering,
+                    version=seed.version,
+                    enabled_by_default=seed.enabled_by_default,
+                    config_json=dict(seed.config_json),
+                )
+            )
+            inserted += 1
+            continue
+
+        changed = False
+        values: dict[str, Any] = {
+            "agent": seed.agent,
+            "title": seed.title,
+            "ordering": seed.ordering,
+            "version": seed.version,
+            "enabled_by_default": seed.enabled_by_default,
+            "config_json": seed.config_json,
+        }
+        for field, value in values.items():
+            current = getattr(existing, field)
+            if current != value:
+                setattr(existing, field, dict(value) if field == "config_json" else value)
+                changed = True
+        if changed:
+            existing.updated_at = dt.datetime.now(dt.UTC)
+            updated += 1
+        else:
+            unchanged += 1
+    return SeedSummary(inserted=inserted, updated=updated, unchanged=unchanged)
+
+
+async def _seed_cli() -> None:
+    from app.core.db import make_engine, make_sessionmaker
+
+    engine = make_engine()
+    try:
+        maker = make_sessionmaker(engine)
+        async with maker() as session:
+            summary = await seed_module_registry(session)
+            await session.commit()
+    finally:
+        await engine.dispose()
+    print(
+        "module_registry: "
+        f"{summary.inserted} ajoutes, {summary.updated} mis a jour, "
+        f"{summary.unchanged} inchanges"
+    )
+
+
+if __name__ == "__main__":
+    import asyncio
+
+    asyncio.run(_seed_cli())

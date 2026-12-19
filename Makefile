@@ -30,8 +30,8 @@ ready:         ## /health/ready de la gateway (DB + Redis)
 
 seed-kb:       ## (Phase 2) Ingère la base de connaissances
 	@echo "TODO"
-seed-modules:  ## (B0.4) Charge le registre des modules
-	@echo "TODO"
+seed-modules:  ## (B0.2) Charge le registre des modules (§6)
+	docker compose run --rm gateway python -m app.models.tables
 create-admin:  ## Crée le premier compte admin (dans le conteneur gateway)
 	docker compose run --rm gateway python -m app.admin
 reset-admin:   ## Réinitialise le mot de passe admin
