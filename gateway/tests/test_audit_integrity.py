@@ -145,7 +145,7 @@ async def test_admin_audit_endpoint_is_read_only_and_admin_only(
         "table_present": True,
         "chain_valid": True,
         "truncate_guard_enabled": True,
-        "entries": 2,
+        "entries": 3,
     }
     assert len(body["entries"]) == 1
     assert body["entries"][0]["action"] == "a1"

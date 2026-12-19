@@ -11,6 +11,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.security import tokens
+from app.security.audit import append_audit
 from app.security.rbac import role_at_least
 
 _bearer = HTTPBearer(auto_error=False)
@@ -47,9 +48,25 @@ async def get_current_user(
     return CurrentUser(id=uuid.UUID(payload["sub"]), role=str(payload["role"]))
 
 
-def require_role(min_role: str) -> Callable[[CurrentUser], Awaitable[CurrentUser]]:
-    async def dependency(user: CurrentUser = Depends(get_current_user)) -> CurrentUser:
+def require_role(min_role: str) -> Callable[..., Awaitable[CurrentUser]]:
+    async def dependency(
+        request: Request,
+        user: CurrentUser = Depends(get_current_user),
+        session: AsyncSession = Depends(get_session),
+    ) -> CurrentUser:
         if not role_at_least(user.role, min_role):
+            await append_audit(
+                session,
+                action="rbac.denied",
+                actor_id=user.id,
+                target=request.url.path,
+                params={
+                    "method": request.method,
+                    "actual_role": user.role,
+                    "required_role": min_role,
+                },
+            )
+            await session.commit()
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN, detail="privilèges insuffisants"
             )
