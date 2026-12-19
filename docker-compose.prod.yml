@@ -1,0 +1,187 @@
+# Stack de PRODUCTION.
+# - Seul nginx est exposé sur l'hôte (HTTP redirigé vers HTTPS + TLS).
+# - gateway, api_pentest, dashboard et les données restent sur les réseaux internes.
+# - Aucun build ici : les images sont construites en CI puis tirées (`pull`).
+#   Surcharger les images via GATEWAY_IMAGE / API_PENTEST_IMAGE / DASHBOARD_IMAGE
+#   / NGINX_IMAGE si le registre ou le tag diffère.
+# - Secrets attendus :
+#   * POSTGRES_PASSWORD et TEGBESSOU_MASTER_KEY obligatoires (variables d'env) ;
+#   * clé PEM JWT dans ${TEGBESSOU_SECRETS_DIR:-./secrets}/jwt_ed25519 ;
+#   * certificats TLS dans ${TLS_CERT_DIR:-./deploy/nginx/certs}/
+#     (fullchain.pem + privkey.pem).
+name: tegbessou-prod
+
+networks:
+  db_net:
+  queue_net:
+  edge_net:
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-tegbessou}
+      POSTGRES_USER: ${POSTGRES_USER:-tegbessou_app}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD est requis}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks:
+      - db_net
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    mem_limit: 512m
+    security_opt:
+      - no-new-privileges:true
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--save", "60", "1"]
+    volumes:
+      - redisdata:/data
+    networks:
+      - queue_net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    mem_limit: 256m
+    security_opt:
+      - no-new-privileges:true
+
+  gateway:
+    image: ${GATEWAY_IMAGE:-ghcr.io/zeromisconfig/tegbessou-gateway:latest}
+    restart: unless-stopped
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-tegbessou}
+      POSTGRES_USER: ${POSTGRES_USER:-tegbessou_app}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD est requis}
+      REDIS_URL: redis://redis:6379/0
+      TEGBESSOU_MASTER_KEY: ${TEGBESSOU_MASTER_KEY:?TEGBESSOU_MASTER_KEY est requis}
+      JWT_PRIVATE_KEY_PATH: ${JWT_PRIVATE_KEY_PATH:-/run/secrets/jwt_ed25519}
+      REQUIRE_MFA: ${REQUIRE_MFA:-true}
+      FILE_VAULT_DIR: /data/authorizations
+    volumes:
+      - authorizations:/data/authorizations
+      - ${TEGBESSOU_SECRETS_DIR:-./secrets}:/run/secrets:ro
+    expose:
+      - "8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - db_net
+      - queue_net
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health/ready').status==200 else 1)"
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    mem_limit: 512m
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  api_pentest:
+    image: ${API_PENTEST_IMAGE:-ghcr.io/zeromisconfig/tegbessou-api_pentest:latest}
+    restart: unless-stopped
+    environment:
+      GATEWAY_INTERNAL_URL: ${GATEWAY_INTERNAL_URL:-http://gateway:8000}
+    expose:
+      - "8000"
+    depends_on:
+      gateway:
+        condition: service_healthy
+    networks:
+      - queue_net
+      - edge_net
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health').status==200 else 1)"
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    mem_limit: 512m
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  dashboard:
+    # Le dist statique est produit par la CI ; l'image nginx ne fait que le servir.
+    image: ${DASHBOARD_IMAGE:-nginx:1.27-alpine}
+    restart: unless-stopped
+    volumes:
+      - ./dashboard/dist:/usr/share/nginx/html:ro
+      - ./deploy/nginx/dashboard.conf:/etc/nginx/conf.d/default.conf:ro
+    expose:
+      - "80"
+    networks:
+      - edge_net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    mem_limit: 128m
+    security_opt:
+      - no-new-privileges:true
+
+  nginx:
+    image: ${NGINX_IMAGE:-nginx:1.27-alpine}
+    restart: unless-stopped
+    environment:
+      PUBLIC_DOMAIN: ${PUBLIC_DOMAIN:-tegbessou.exemple.tld}
+    volumes:
+      - ./deploy/nginx/default.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - ${TLS_CERT_DIR:-./deploy/nginx/certs}:/etc/nginx/tls:ro
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+    depends_on:
+      dashboard:
+        condition: service_healthy
+      api_pentest:
+        condition: service_healthy
+    networks:
+      - edge_net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    mem_limit: 128m
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  pgdata:
+  redisdata:
+  authorizations:
