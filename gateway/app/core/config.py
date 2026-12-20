@@ -24,8 +24,9 @@ class Settings(BaseSettings):
     access_ttl_seconds: int = 900  # 15 min
     refresh_ttl_seconds: int = 604800  # 7 jours
 
-    # MFA TOTP : désactivée par défaut (usage local). À activer sur toute instance exposée.
-    require_mfa: bool = False
+    # MFA TOTP : désactivée par défaut (usage local). À activer via REQUIRE_MFA=true
+    # en production. Le compose prod doit setter cette variable.
+    require_mfa: bool = Field(default=False, validation_alias="REQUIRE_MFA")
 
     # Coffre de fichiers (autorisations) — répertoire du volume + limite de taille
     file_vault_dir: str = Field(default="/data/authorizations", validation_alias="FILE_VAULT_DIR")
