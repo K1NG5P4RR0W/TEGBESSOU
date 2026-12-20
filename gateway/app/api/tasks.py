@@ -22,10 +22,12 @@ from arq.connections import ArqRedis
 from arq.jobs import Job, JobStatus
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
+from redis.exceptions import RedisError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import CurrentUser, get_arq_pool, get_current_user, get_session, require_role
 from app.models.tables import Engagement
+from app.security import ratelimit
 from app.security.audit import append_audit
 from app.security.scope import ScopeViolationError, enforce_scope
 from app.services.assets import insert_discovered_assets
@@ -35,6 +37,11 @@ from app.wrappers.registry import get_wrapper
 from app.wrappers.subfinder import InvalidTargetError, SubfinderWrapper
 
 router = APIRouter(prefix="/engagements/{engagement_id}/tasks", tags=["tasks"])
+
+# Défauts du token bucket par engagement (§12.3, P0.1). Le réglage fin par
+# engagement (TrafficConfig.max_rps) prendra le relais en Phase 1.
+RATE_LIMIT_RATE = 5.0
+RATE_LIMIT_CAPACITY = 5.0
 
 CommandName = Literal["echo", "id", "sleep"]
 
@@ -97,6 +104,55 @@ async def _require_task(
     return row
 
 
+async def _enforce_rate_limit(
+    arq_pool: ArqRedis,
+    session: AsyncSession,
+    *,
+    engagement_id: uuid.UUID,
+    actor_id: uuid.UUID,
+) -> None:
+    """Token bucket par engagement, appliqué sur chaque enqueue (P0.1).
+
+    - dépassement : 429 + audit `ratelimit.denied` (isolation par engagement) ;
+    - Redis indisponible : décision R4 (fail-open) — la requête passe et un
+      événement `ratelimit.unavailable` est journalisé pour la surveillance.
+    """
+    try:
+        allowed = await ratelimit.allow(
+            arq_pool,
+            str(engagement_id),
+            rate=RATE_LIMIT_RATE,
+            capacity=RATE_LIMIT_CAPACITY,
+        )
+        unavailable = False
+    except RedisError:
+        allowed, unavailable = True, True
+
+    if unavailable:
+        await append_audit(
+            session,
+            action="ratelimit.unavailable",
+            actor_id=actor_id,
+            engagement_id=engagement_id,
+            params={"policy": "fail-open (R4)"},
+        )
+        await session.commit()
+        return
+    if not allowed:
+        await append_audit(
+            session,
+            action="ratelimit.denied",
+            actor_id=actor_id,
+            engagement_id=engagement_id,
+            params={"rate": RATE_LIMIT_RATE, "capacity": RATE_LIMIT_CAPACITY},
+        )
+        await session.commit()
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="rate limit dépassé pour cet engagement",
+        )
+
+
 def _task_out(row: dict[str, object]) -> TaskOut:
     return TaskOut(
         id=str(row["id"]),
@@ -116,6 +172,7 @@ async def enqueue_noop_task(
     arq_pool: ArqRedis = Depends(get_arq_pool),
 ) -> TaskOut:
     eng = await _get_active_engagement(session, engagement_id)
+    await _enforce_rate_limit(arq_pool, session, engagement_id=engagement_id, actor_id=actor.id)
     args = _build_args(body)
     task_id = uuid.uuid4()
     await create_queued_task(
@@ -151,6 +208,7 @@ async def enqueue_subfinder_task(
     """Met en file un job subfinder réel — passif, sources fixes sans clé
     (voir app/wrappers/subfinder.py), sortie réseau via le sas d'egress."""
     eng = await _get_active_engagement(session, engagement_id)
+    await _enforce_rate_limit(arq_pool, session, engagement_id=engagement_id, actor_id=actor.id)
     try:
         await enforce_scope(
             session, engagement_id=engagement_id, target=body.target, actor_id=actor.id
@@ -200,6 +258,7 @@ async def enqueue_httpx_task(
     """Met en file un job httpx réel — ACTIF (touche la cible in-scope),
     sortie réseau via le sas d'egress (allowlist A, cible de l'engagement)."""
     eng = await _get_active_engagement(session, engagement_id)
+    await _enforce_rate_limit(arq_pool, session, engagement_id=engagement_id, actor_id=actor.id)
     try:
         await enforce_scope(
             session, engagement_id=engagement_id, target=body.target, actor_id=actor.id
