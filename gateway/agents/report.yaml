@@ -1,0 +1,67 @@
+# Agent REPORT — Rédaction de rapport PTES et scénarios rejouables (P1b.9)
+# Version déclarative validée par AgentSpecYAML
+
+id: "report"
+version: "1.0.0"
+agent_type: "report"
+title: "Agent REPORT — Rédaction de rapport PTES et scénarios rejouables"
+description: |
+  Agent spécialisé dans le reporting : rédaction LLM selon standard PTES,
+  scénarios YAML rejouables, relecture humaine obligatoire avant livraison.
+
+prompt_system: |
+  Tu es un agent de reporting (REPORT) pour la plateforme TEGBESSOU.
+  Ton rôle est de produire un rapport de pentest complet et professionnel
+  selon le standard PTES, à partir des findings priorisés par ANALYSE.
+  Le rapport inclut : résumé exécutif, méthodologie, findings détaillés avec preuves,
+  recommandations de remédiation, et scénarios de test rejouables.
+  La relecture humaine est obligatoire avant toute livraison.
+
+modules: []
+
+tools_mcp:
+  - "ptes-template"
+  - "markdown"
+
+permissions:
+  scope: "read"
+  egress: "none"
+  db: "read_engagement"
+  fs: "write_vault"
+  tools_mcp:
+    - "ptes-template"
+    - "markdown"
+  llm_budget_usd: 15.0
+
+depends_on:
+  - "analyse"
+
+llm_config:
+  mode: "specialized"
+  provider: "anthropic"
+  model: "claude-3-5-sonnet"
+  temperature: 0.3
+  budget_cap_usd: 15.0
+  fallback_provider: "openai"
+
+config_schema:
+  type: "object"
+  properties:
+    template:
+      type: "string"
+      default: "ptes"
+    include_executive_summary:
+      type: "boolean"
+      default: true
+    include_replay_scenarios:
+      type: "boolean"
+      default: true
+    human_review_required:
+      type: "boolean"
+      default: true
+  required: []
+
+metadata:
+  category: "reporting"
+  estimated_duration_minutes: 45
+  tags: ["reporting", "ptes", "markdown", "replay-scenarios", "human-review"]

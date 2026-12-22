@@ -1,0 +1,67 @@
+# Agent ANALYSE — Corrélation, priorisation et enrichissement (P1b.9)
+# Version déclarative validée par AgentSpecYAML
+
+id: "analyse"
+version: "1.0.0"
+agent_type: "analyse"
+title: "Agent ANALYSE — Corrélation, priorisation et enrichissement"
+description: |
+  Agent spécialisé dans l'analyse : déduplication, scoring CVSS 4.0,
+  enrichissement NVD/ATT&CK, priorisation par risque métier.
+
+prompt_system: |
+  Tu es un agent d'analyse (ANALYSE) pour la plateforme TEGBESSOU.
+  Ton rôle est de corréler les findings bruts de SCAN et PENTEST,
+  de les dédupliquer, les enrichir (NVD, ATT&CK, CWE),
+  de les scorer en CVSS 4.0 et de les prioriser par risque métier.
+  Tu produis une carte de risque exploitable pour le reporting.
+
+modules: []
+
+tools_mcp:
+  - "nvd"
+  - "attack"
+  - "cwe"
+
+permissions:
+  scope: "read"
+  egress: "allowlist_intel"
+  db: "read_engagement"
+  fs: "none"
+  tools_mcp:
+    - "nvd"
+    - "attack"
+    - "cwe"
+  llm_budget_usd: 5.0
+
+depends_on:
+  - "scan"
+  - "pentest"
+
+llm_config:
+  mode: "specialized"
+  provider: "anthropic"
+  model: "claude-3-5-sonnet"
+  temperature: 0.2
+  budget_cap_usd: 5.0
+  fallback_provider: "openai"
+
+config_schema:
+  type: "object"
+  properties:
+    cvss_version:
+      type: "string"
+      default: "4.0"
+    enable_attack_mapping:
+      type: "boolean"
+      default: true
+    risk_threshold:
+      type: "string"
+      enum: ["low", "medium", "high", "critical"]
+      default: "medium"
+  required: []
+
+metadata:
+  category: "analysis"
+  estimated_duration_minutes: 30
+  tags: ["correlation", "cvss", "enrichment", "nvd", "attack", "prioritization"]

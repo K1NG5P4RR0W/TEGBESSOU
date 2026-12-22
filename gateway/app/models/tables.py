@@ -250,6 +250,76 @@ class LLMUsage(Base):
     ts: Mapped[dt.datetime] = mapped_column(TIMESTAMP(timezone=True), server_default=text("now()"))
 
 
+
+
+class AgentRegistry(Base):
+    """Registre des agents (AgentSpec versionnés) — distinct de ModuleRegistry (DEC-004)."""
+
+    __tablename__ = "agent_registry"
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    version: Mapped[str] = mapped_column(Text, primary_key=True)
+    agent_type: Mapped[str] = mapped_column(Text, index=True)
+    title: Mapped[str] = mapped_column(Text)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    prompt_system: Mapped[str] = mapped_column(Text)
+    modules: Mapped[list[str]] = mapped_column(JSONB, server_default=text("'[]'"))
+    tools_mcp: Mapped[list[str]] = mapped_column(JSONB, server_default=text("'[]'"))
+    permissions: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'"))
+    depends_on: Mapped[list[str]] = mapped_column(JSONB, server_default=text("'[]'"))
+    provenance: Mapped[str] = mapped_column(
+        Text, server_default=text("'native'")
+    )  # native | external | adapted | user:<id>
+    llm_config: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'"))
+    config_schema: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'"))
+    status: Mapped[str] = mapped_column(Text, server_default=text("'active'"))
+    is_native: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    created_at: Mapped[dt.datetime] = mapped_column(
+        TIMESTAMP(timezone=True), server_default=text("now()")
+    )
+    updated_at: Mapped[dt.datetime] = mapped_column(
+        TIMESTAMP(timezone=True), server_default=text("now()")
+    )
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('active','deprecated','disabled')",
+            name="agent_registry_status_chk",
+        ),
+        CheckConstraint(
+            "provenance IN ('native','external','adapted') OR provenance LIKE 'user:%'",
+            name="agent_registry_provenance_chk",
+        ),
+    )
+
+
+class AgentVersion(Base):
+    """Historique immuable des versions d'agents (provenance, hash, signature)."""
+
+    __tablename__ = "agent_versions"
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    agent_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("agent_registry.id", ondelete="CASCADE"), index=True
+    )
+    version: Mapped[str] = mapped_column(Text)
+    prompt_system: Mapped[str] = mapped_column(Text)
+    modules: Mapped[list[str]] = mapped_column(JSONB, server_default=text("'[]'"))
+    tools_mcp: Mapped[list[str]] = mapped_column(JSONB, server_default=text("'[]'"))
+    permissions: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'"))
+    depends_on: Mapped[list[str]] = mapped_column(JSONB, server_default=text("'[]'"))
+    provenance: Mapped[str] = mapped_column(Text)
+    llm_config: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'"))
+    config_schema: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'"))
+    content_hash: Mapped[str] = mapped_column(Text, index=True)
+    signature: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUIDpk, ForeignKey("users.id"), nullable=True
+    )
+    created_at: Mapped[dt.datetime] = mapped_column(
+        TIMESTAMP(timezone=True), server_default=text("now()")
+    )
+    __table_args__ = (
+        UniqueConstraint("agent_id", "version", name="agent_versions_agent_version_uq"),
+    )
+
 @dataclass(frozen=True)
 class ModuleSeed:
     id: str

@@ -1,0 +1,70 @@
+# Agent RECON — Reconnaissance et collecte d'information (P1b.9)
+# Version déclarative validée par AgentSpecYAML
+
+id: "recon"
+version: "1.0.0"
+agent_type: "recon"
+title: "Agent RECON — Reconnaissance et collecte d'information"
+description: |
+  Agent spécialisé dans la phase de reconnaissance : OSINT,
+  énumération de sous-domaines, découverte d'infrastructure,
+  fingerprinting, cartographie des points d'entrée.
+
+prompt_system: |
+  Tu es un agent de reconnaissance (RECON) pour la plateforme TEGBESSOU.
+  Ton rôle est de collecter un maximum d'informations sur la cible
+  dans le strict respect du scope autorisé. Tu exécutes les modules
+  qui te sont assignés dans l'ordre, tu synthétises les résultats et
+  tu identifies les surfaces d'attaque potentielles. Tu ne dois jamais
+  sortir du scope, jamais faire d'actions actives sans autorisation,
+  et toujours tracer tes découvertes via les assets normalisés.
+
+modules:
+  - "recon.m01_osint"
+  - "recon.m02_subdomains"
+  - "recon.m03_origin_ip"
+  - "recon.m04_fingerprint"
+  - "recon.m05_technologies"
+  - "recon.m06a_cve_local"
+  - "recon.m07_js_mining"
+  - "recon.m08_entry_points"
+  - "recon.m09_dorking"
+
+tools_mcp: []
+
+permissions:
+  scope: "read"
+  egress: "allowlist_osint"
+  db: "read_engagement"
+  fs: "none"
+  tools_mcp: []
+  llm_budget_usd: 5.0
+
+depends_on: []
+
+llm_config:
+  mode: "specialized"
+  provider: "anthropic"
+  model: "claude-3-5-sonnet"
+  temperature: 0.2
+  budget_cap_usd: 5.0
+  fallback_provider: "openai"
+
+config_schema:
+  type: "object"
+  properties:
+    max_subdomains:
+      type: "integer"
+      default: 10000
+    enable_js_mining:
+      type: "boolean"
+      default: true
+    enable_dorking:
+      type: "boolean"
+      default: true
+  required: []
+
+metadata:
+  category: "reconnaissance"
+  estimated_duration_minutes: 60
+  tags: ["osint", "subdomain-enum", "fingerprinting", "asset-discovery"]

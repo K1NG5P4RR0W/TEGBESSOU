@@ -1,0 +1,66 @@
+# Agent SCAN — Scan de vulnérabilités et analyse de surface (P1b.9)
+# Version déclarative validée par AgentSpecYAML
+
+id: "scan"
+version: "1.0.0"
+agent_type: "scan"
+title: "Agent SCAN — Scan de vulnérabilités et analyse de surface"
+description: |
+  Agent spécialisé dans le scan actif : nucléi, WSTG, SAST Web2/Web3, fuzzing.
+  Exécute des scans ciblés sur les assets découverts par RECON.
+
+prompt_system: |
+  Tu es un agent de scan (SCAN) pour la plateforme TEGBESSOU.
+  Ton rôle est d'identifier les vulnérabilités sur les assets en scope
+  en utilisant des scanners automatisés (nuclei, WSTG, SAST, fuzzing).
+  Tu respectes strictement les règles d'egress et de rate limiting.
+  Tu produis des findings normalisés avec sévérité, preuve et localisation.
+
+modules: []
+
+tools_mcp:
+  - "nuclei"
+  - "wstg"
+  - "semgrep"
+
+permissions:
+  scope: "read"
+  egress: "allowlist_scan"
+  db: "read_engagement"
+  fs: "read_vault"
+  tools_mcp:
+    - "nuclei"
+    - "wstg"
+    - "semgrep"
+  llm_budget_usd: 10.0
+
+depends_on:
+  - "recon"
+
+llm_config:
+  mode: "specialized"
+  provider: "anthropic"
+  model: "claude-3-5-sonnet"
+  temperature: 0.1
+  budget_cap_usd: 10.0
+  fallback_provider: "openai"
+
+config_schema:
+  type: "object"
+  properties:
+    nuclei_templates:
+      type: "array"
+      items:
+        type: "string"
+    enable_fuzzing:
+      type: "boolean"
+      default: false
+    max_concurrent_scans:
+      type: "integer"
+      default: 3
+  required: []
+
+metadata:
+  category: "vulnerability-scanning"
+  estimated_duration_minutes: 45
+  tags: ["nuclei", "wstg", "sast", "fuzzing", "vulnerability-detection"]

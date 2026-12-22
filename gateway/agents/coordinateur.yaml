@@ -1,0 +1,65 @@
+# Agent COORDINATEUR — Planification, délégation et réconciliation (P1b.9)
+# Version déclarative validée par AgentSpecYAML
+
+id: "coordinateur"
+version: "1.0.0"
+agent_type: "coordinator"
+title: "Agent COORDINATEUR — Planification, délégation et réconciliation"
+description: |
+  Agent méta orchestrant les agents spécialisés : planification, sélection agents,
+  délégation, réconciliation, gestion erreurs/reprises. Ne fait pas d'orchestration
+  technique (Phase Runner) mais décide *quoi* faire et *qui* le fait.
+
+prompt_system: |
+  Tu es l'agent coordinateur (COORDINATEUR) pour la plateforme TEGBESSOU.
+  Ton rôle est de planifier l'engagement, sélectionner les agents appropriés,
+  leur déléguer des tâches via AgentTask, réconcilier les résultats,
+  gérer les erreurs et reprises. Tu ne fais PAS d'orchestration technique
+  (séquencement modules, transitions, checkpoints) — c'est le rôle du Phase Runner.
+  Tu décides *quoi* faire et *qui* le fait ; le Phase Runner exécute
+  *dans quel ordre* ; les agents spécialisés font *comment*.
+
+modules: []
+
+tools_mcp:
+  - "agent-task"
+  - "phase-runner"
+
+permissions:
+  scope: "read"
+  egress: "none"
+  db: "read_engagement"
+  fs: "none"
+  tools_mcp:
+    - "agent-task"
+    - "phase-runner"
+  llm_budget_usd: 5.0
+
+depends_on: []
+
+llm_config:
+  mode: "general"
+  provider: "anthropic"
+  model: "claude-3-5-sonnet"
+  temperature: 0.2
+  budget_cap_usd: 5.0
+  fallback_provider: "openai"
+
+config_schema:
+  type: "object"
+  properties:
+    max_parallel_agents:
+      type: "integer"
+      default: 3
+    retry_policy:
+      type: "string"
+      default: "exponential_backoff"
+    checkpoint_on_failure:
+      type: "boolean"
+      default: true
+  required: []
+
+metadata:
+  category: "coordination"
+  estimated_duration_minutes: 15
+  tags: ["coordination", "planning", "delegation", "reconciliation", "meta-agent"]
