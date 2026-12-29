@@ -1,25 +1,22 @@
 """Validation complémentaire P1b.4-M1 — Tests pour critères officiels."""
-import asyncio
 import json
 import uuid
 from datetime import datetime, timedelta
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from app.execution.adapter import JobResult, JobSpec, JobNotFoundError, JobTimeoutError
+from app.execution.adapter import JobNotFoundError, JobResult, JobSpec, JobTimeoutError
 from app.execution.inmemory_adapter import InMemoryAdapter
 from app.modules.recon_m1_osint import OSINTModule, OSINTModuleWrapper, create_osint_module_spec
 from app.security.agent_permissions import AgentPermissions
 from app.wrappers.asn_intel import AmassIntelWrapper, IrrWrapper, RdapIpWrapper
-from app.wrappers.base import ToolWrapper, WrapperItem, WrapperResult
+from app.wrappers.base import WrapperItem, WrapperResult
 from app.wrappers.cert_transparency import CertSpotterWrapper, CrtShWrapper
 from app.wrappers.dns import DnsWrapper, DnsxWrapper, SpfDmarcWrapper
-from app.wrappers.github_leaks import GitDorkerWrapper, GitHubSubdomainsWrapper, GithoundWrapper
-from app.wrappers.linked_assets import AnalyticsWrapper, FaviconHashWrapper, LinkedAssetsWrapper
+from app.wrappers.github_leaks import GitDorkerWrapper, GithoundWrapper, GitHubSubdomainsWrapper
+from app.wrappers.linked_assets import AnalyticsWrapper, FaviconHashWrapper
 from app.wrappers.whois_rdap import RdapWrapper, WhoisRdapWrapper
-
 
 ENGAGEMENT_ID = str(uuid.uuid4())
 SCOPE_RULES = [
@@ -412,8 +409,9 @@ class TestOSINTValidation:
 
     def test_models_not_duplicated_in_tables_py(self) -> None:
         """Vérifie que les modèles ne sont définis qu'une seule fois."""
-        import app.models.tables as tables
         import inspect
+
+        import app.models.tables as tables
 
         model_names = ["Checkpoint", "PhaseExecution", "WorkflowExecution"]
         for name in model_names:

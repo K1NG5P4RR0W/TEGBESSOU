@@ -24,6 +24,7 @@ import pgserver  # noqa: E402
 import psycopg  # noqa: E402
 import pytest  # noqa: E402
 import pytest_asyncio  # noqa: E402
+from alembic.config import Config  # noqa: E402
 from arq import worker as arq_worker  # noqa: E402
 from arq.connections import ArqRedis  # noqa: E402
 from fakeredis.aioredis import FakeAsyncRedisConnection  # noqa: E402
@@ -38,7 +39,6 @@ from sqlalchemy.ext.asyncio import (  # noqa: E402
 )
 
 from alembic import command  # noqa: E402
-from alembic.config import Config  # noqa: E402
 
 GATEWAY_DIR = pathlib.Path(__file__).resolve().parent.parent
 

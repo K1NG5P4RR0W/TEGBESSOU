@@ -1,8 +1,8 @@
 """Test du module OSINT M1."""
 import asyncio
 
-from app.modules.recon_m1_osint import OSINTModule, create_osint_module_spec
 from app.execution.inmemory_adapter import InMemoryAdapter
+from app.modules.recon_m1_osint import OSINTModule, create_osint_module_spec
 
 
 async def test_osint_module_creation():

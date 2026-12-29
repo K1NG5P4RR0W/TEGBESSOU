@@ -45,6 +45,8 @@ jobs:
       - uses: actions/checkout@v7
       - name: Installer uv (même convention que ci.yml)
         uses: astral-sh/setup-uv@v10.1.0
+        with:
+          python-version: "3.12"
       - name: Installer redis-server RÉEL (requis par les intégrations B5.2.5.1)
         run: |
           set -euo pipefail
@@ -128,6 +130,10 @@ jobs:
       - name: Harnais runtime B5.2.1.9 adapté B5.2.5.1 (rapports JUnit + log)
         run: |
           set -euo pipefail
+          # Le volume dynamic/ est créé root par compose : rendre le
+          # répertoire inscriptible par le harnais hôte (runner jetable).
+          sudo mkdir -p egress-gateway/dynamic
+          sudo chmod -R a+rwX egress-gateway/dynamic
           python3 gateway/tests/runtime_egress_b5219.py \
             --junit artifacts/runtime-junit.xml 2>&1 | tee artifacts/runtime-b5219.log
       # B5.2.5.4 : frontière DoH/DoT (DoT bloqué, DoH selon SNI, DoH-wire

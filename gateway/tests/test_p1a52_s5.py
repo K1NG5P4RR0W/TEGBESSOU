@@ -19,32 +19,24 @@ Niveaux de preuve distingués (DEC-012 D6) :
 from __future__ import annotations
 
 import os
-import pytest_asyncio
 import subprocess
 import uuid
-from types import SimpleNamespace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+import pytest_asyncio
 from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
-from app.core.control_lock import (
-    GATEWAY_CONTROL_LOCK_KEY,
-    ControlLockLostError,
-    ControlLockUnavailable,
-    GatewayControlLock,
-    GatewayInstanceRefused,
-)
 from app.execution.agent_registry import AgentRegistryService
 from app.execution.inmemory_adapter import InMemoryAdapter
 from app.execution.module_registry import ModuleRegistryService, ModuleSpec
 from app.execution.phase_runner import (
-    CheckpointRequiredError,
     PhaseRunner,
     PhaseRunnerError,
 )

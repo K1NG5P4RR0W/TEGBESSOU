@@ -1,8 +1,7 @@
 import pytest
 
-from app.wrappers.subdominator import SubdominatorWrapper, InvalidTargetError
 from app.wrappers.base import WrapperResult
-
+from app.wrappers.subdominator import SubdominatorWrapper
 
 SAMPLE = "\n".join([
     '{"subdomain":"api.example.com","source":"crt.sh"}',

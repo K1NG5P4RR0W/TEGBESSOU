@@ -1,8 +1,7 @@
 import pytest
 
-from app.wrappers.amass_enum import AmassEnumWrapper, InvalidTargetError
+from app.wrappers.amass_enum import AmassEnumWrapper
 from app.wrappers.base import WrapperResult
-
 
 SAMPLE = "\n".join([
     '{"name":"api.example.com","source":"crtsh","tag":"cert"}',

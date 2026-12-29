@@ -1,8 +1,6 @@
 import pytest
 
-from app.wrappers.censys_subdomain import CensysSubdomainWrapper, InvalidTargetError
-from app.wrappers.base import WrapperResult
-
+from app.wrappers.censys_subdomain import CensysSubdomainWrapper
 
 MOCK_JSON = {
     "result": {
@@ -62,7 +60,6 @@ def test_parse_normalizes_dedupes_and_keeps_source() -> None:
 
 
 def test_parse_empty() -> None:
-    import json
     w = CensysSubdomainWrapper(api_id="id", api_secret="secret")
     assert w.parse("", "example.com").items == []
 

@@ -4,14 +4,13 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from app.agents.contracts import AgentContext, AgentResult, AgentTask, AgentResultStatus
+from app.agents.contracts import AgentResult, AgentResultStatus
 from app.agents.event_bus import EventBus
 from app.execution.agent_registry import AgentRegistryService, AgentSpec
 from app.execution.agent_task_gate import AgentTaskGate
 from app.execution.inmemory_adapter import InMemoryAdapter
 from app.execution.module_registry import ModuleRegistryService, ModuleSpec
 from app.execution.phase_runner import PhaseRunner
-from app.models.tables import Checkpoint, Engagement, PhaseExecution, WorkflowExecution
 from app.security.agent_permissions import AgentPermissions
 
 

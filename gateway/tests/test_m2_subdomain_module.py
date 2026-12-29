@@ -1,17 +1,15 @@
 """Tests pour le module M2 - Énumération de sous-domaines."""
-import asyncio
 import json
 import uuid
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
 
-from app.execution.adapter import JobResult, JobSpec
+from app.execution.adapter import JobResult
 from app.execution.inmemory_adapter import InMemoryAdapter
 from app.modules.recon_m2_subdomains import SubdomainModule, create_subdomain_module_spec
 from app.security.agent_permissions import AgentPermissions
-
 
 ENGAGEMENT_ID = str(uuid.uuid4())
 SCOPE_RULES = [

@@ -1,7 +1,6 @@
 import pytest
 
-from app.wrappers.chaos import ChaosWrapper, InvalidTargetError
-from app.wrappers.base import WrapperResult
+from app.wrappers.chaos import ChaosWrapper
 
 
 def test_build_args_basic_with_key() -> None:

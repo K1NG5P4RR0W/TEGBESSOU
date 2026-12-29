@@ -40,11 +40,11 @@ from app.agents.contracts import (
     AgentTask,
 )
 from app.core.config import settings
+from app.execution.agent_task_gate import AgentTaskGate
 from app.execution.arq_adapter import (
     AGENT_TASK_CANCEL_PREFIX,
     _agent_context_key,
 )
-from app.execution.agent_task_gate import AgentTaskGate
 from app.execution.worker_resilience import (
     ResilientWorker,
     resume_refusal_reason,

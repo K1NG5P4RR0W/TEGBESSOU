@@ -1,6 +1,6 @@
 import pytest
 
-from app.wrappers.assetfinder import AssetfinderWrapper, InvalidTargetError
+from app.wrappers.assetfinder import AssetfinderWrapper
 from app.wrappers.base import WrapperResult
 
 

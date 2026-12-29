@@ -1,7 +1,6 @@
 import pytest
 
-from app.wrappers.findomain import FindomainWrapper, InvalidTargetError
-from app.wrappers.base import WrapperResult
+from app.wrappers.findomain import FindomainWrapper
 
 
 def test_build_args_basic() -> None:

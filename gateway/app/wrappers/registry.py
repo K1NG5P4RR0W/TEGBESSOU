@@ -7,13 +7,13 @@ une ligne ici, rien d'autre à modifier.
 
 from __future__ import annotations
 
+from app.wrappers.alterx import AlterxPermutationWrapper, AlterxWrapper
 from app.wrappers.amass_enum import AmassEnumWrapper
 from app.wrappers.asn_intel import AmassIntelWrapper, IrrWrapper, RdapIpWrapper
-from app.wrappers.alterx import AlterxPermutationWrapper, AlterxWrapper
 from app.wrappers.assetfinder import AssetfinderWrapper
 from app.wrappers.base import ToolWrapper
-from app.wrappers.cert_transparency import CertSpotterWrapper, CrtShWrapper
 from app.wrappers.censys_subdomain import CensysSubdomainWrapper
+from app.wrappers.cert_transparency import CertSpotterWrapper, CrtShWrapper
 from app.wrappers.chaos import ChaosWrapper
 from app.wrappers.dns import DnsWrapper, DnsxWrapper, SpfDmarcWrapper
 from app.wrappers.findomain import FindomainWrapper

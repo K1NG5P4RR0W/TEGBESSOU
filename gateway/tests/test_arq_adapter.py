@@ -5,19 +5,18 @@ import uuid
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-
 from arq.jobs import JobStatus
+
+from app.agents.contracts import AgentResult, AgentResultStatus, AgentTask
 from app.execution.adapter import (
     AdapterUnavailableError,
     AgentTaskNotFoundError,
-    AgentTaskTimeoutError,
     JobNotFoundError,
     JobResult,
     JobSpec,
     JobTimeoutError,
 )
 from app.execution.arq_adapter import ArqAdapter
-from app.agents.contracts import AgentResult, AgentResultStatus, AgentTask
 
 
 @pytest.fixture
