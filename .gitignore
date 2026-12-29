@@ -4,6 +4,9 @@
 !.env.example
 *.key
 *.pem
+# Clés Egress locales provisionnées par l'opérateur (jamais committées :
+# ni la privée Gateway, ni la publique du sas dans ce répertoire).
+egress-gateway/keys/
 secrets/
 /run/secrets/
 
@@ -26,5 +29,25 @@ build/
 # Divers
 .DS_Store
 *.log
+artifacts/
 .idea/
+
+# Runtime Egress : politiques signées éphémères générées par les harnais
+egress-gateway/dynamic/
+# Sauvegardes et scripts de diagnostic jetables (consolidation 2026-12-29)
+*.bak
+gateway/tests/_scratch_*.py
+check_phase1.py
+check_status.py
+# Notes de travail racine (source officielle : dépôt TEGBESSOU-suivi)
+DIAGNOSTIC_PHASE0_ET_PLAN_PHASE1.md
+VERIFICATION_PHASE0.md
+PLAN_DIRECTEUR_TEMP.md
+PLAN_DIRECTEUR_UPDATED.md
+STRATEGIE_FINALISATION_TEGBESSOU.md
+# Copie documentaire imbriquée : source officielle = TEGBESSOU-suivi
+TEGBESSOU-suivi/
+# Copies locales déplacées vers TEGBESSOU-suivi/docs/ (consolidation 2026-12-29)
+docs/EXECUTION_DESIGN.md
+docs/TECHNOLOGY_COVERAGE.md
 .vscode/

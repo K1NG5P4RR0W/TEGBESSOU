@@ -17,6 +17,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     ForeignKey,
+    Index,
     Integer,
     Numeric,
     Text,
@@ -320,6 +321,312 @@ class AgentVersion(Base):
         UniqueConstraint("agent_id", "version", name="agent_versions_agent_version_uq"),
     )
 
+class RefreshToken(Base):
+    __tablename__ = "refresh_tokens"
+    jti: Mapped[uuid.UUID] = mapped_column(UUIDpk, primary_key=True)
+    session_id: Mapped[uuid.UUID] = mapped_column(UUIDpk)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDpk, ForeignKey("users.id", ondelete="CASCADE")
+    )
+    issued_at: Mapped[dt.datetime] = mapped_column(
+        TIMESTAMP(timezone=True), server_default=text("now()")
+    )
+    expires_at: Mapped[dt.datetime] = mapped_column(TIMESTAMP(timezone=True))
+    used_at: Mapped[dt.datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    revoked_at: Mapped[dt.datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    replaced_by: Mapped[uuid.UUID | None] = mapped_column(UUIDpk, nullable=True)
+
+
+class PhaseExecution(Base):
+    """Exécution réelle d'une phase (conception P1a.5.0 §4/§5.1a — P1a.5.1).
+
+    Une ligne par exécution réelle : l'unicité totale (engagement_id, phase)
+    est remplacée par un index partiel UNIQUE sur les états actifs — au plus
+    un run actif par phase, historique complet des runs passés (A7). Les
+    états soldés (completed/failed/cancelled/resumed) sortent de l'ensemble
+    actif ; la reprise explicite (D-01/C2) crée une exécution successeure
+    référencée par `resumed_from` (lignée), l'ancienne étant conservée sans
+    réécriture d'historique. Machine à états : app/execution/phase_state.py.
+    """
+
+    __tablename__ = "phase_execution"
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUIDpk, primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    engagement_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDpk, ForeignKey("engagements.id", ondelete="CASCADE")
+    )
+    phase: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(
+        Text, server_default=text("'pending'")
+    )
+    methodology_version: Mapped[str | None] = mapped_column(Text, nullable=True)
+    started_at: Mapped[dt.datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    completed_at: Mapped[dt.datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    checkpoint_data: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    created_at: Mapped[dt.datetime] = mapped_column(
+        TIMESTAMP(timezone=True), server_default=text("now()")
+    )
+    updated_at: Mapped[dt.datetime] = mapped_column(
+        TIMESTAMP(timezone=True), server_default=text("now()")
+    )
+    # --- P1a.5.1 (v007) : historique, reprise, idempotence, liaison Egress ---
+    # Colonnes renseignées par les missions P1a.5.2+ (Run API, RunDriver,
+    # réconciliateur) ; défauts additifs sans changement de comportement.
+    heartbeat_at: Mapped[dt.datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    workflow_execution_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUIDpk, ForeignKey("workflow_execution.id"), nullable=True
+    )
+    egress_epoch: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    egress_token: Mapped[str | None] = mapped_column(Text, nullable=True)
+    policy_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    revocation_state: Mapped[str | None] = mapped_column(Text, nullable=True)
+    cancel_requested_at: Mapped[dt.datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    idempotency_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    attempt: Mapped[int] = mapped_column(Integer, server_default=text("1"))
+    resumed_from: Mapped[uuid.UUID | None] = mapped_column(
+        UUIDpk, ForeignKey("phase_execution.id"), nullable=True
+    )
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending','running','completed','failed','paused',"
+            "'interrupted','cancelled','resumed')",
+            name="phase_execution_status_chk",
+        ),
+        CheckConstraint(
+            "revocation_state IS NULL OR revocation_state IN "
+            "('not_needed','pending','confirmed','confirmed_by_reconciler',"
+            "'failed_incident')",
+            name="phase_execution_revocation_state_chk",
+        ),
+        # Unicité partielle (§5.1a) : au plus un run actif par phase ;
+        # les états soldés libèrent la place (historique complet, A7).
+        Index(
+            "phase_execution_active_uq",
+            "engagement_id",
+            "phase",
+            unique=True,
+            postgresql_where=text(
+                "status IN ('pending','running','paused','interrupted')"
+            ),
+        ),
+        # Clé d'idempotence client par engagement (§5.1a, §7.1-1) :
+        # rejeu identique = même run ; NULL multiples autorisés.
+        Index(
+            "phase_execution_idempotency_key_uq",
+            "engagement_id",
+            "idempotency_key",
+            unique=True,
+            postgresql_where=text("idempotency_key IS NOT NULL"),
+        ),
+    )
+
+
+class WorkflowExecution(Base):
+    __tablename__ = "workflow_execution"
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUIDpk, primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    engagement_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDpk, ForeignKey("engagements.id", ondelete="CASCADE")
+    )
+    workflow_id: Mapped[str] = mapped_column(Text)
+    version: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(
+        Text, server_default=text("'pending'")
+    )
+    current_module: Mapped[str | None] = mapped_column(Text, nullable=True)
+    completed_modules: Mapped[list[str]] = mapped_column(JSONB, server_default=text("'[]'"))
+    failed_module: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    context: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    started_at: Mapped[dt.datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    completed_at: Mapped[dt.datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    created_at: Mapped[dt.datetime] = mapped_column(
+        TIMESTAMP(timezone=True), server_default=text("now()")
+    )
+    updated_at: Mapped[dt.datetime] = mapped_column(
+        TIMESTAMP(timezone=True), server_default=text("now()")
+    )
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending','running','completed','failed','paused')",
+            name="workflow_execution_status_chk",
+        ),
+    )
+
+
+class Checkpoint(Base):
+    __tablename__ = "checkpoint"
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUIDpk, primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    engagement_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDpk, ForeignKey("engagements.id", ondelete="CASCADE")
+    )
+    phase_execution_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUIDpk, ForeignKey("phase_execution.id"), nullable=True
+    )
+    workflow_execution_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUIDpk, ForeignKey("workflow_execution.id"), nullable=True
+    )
+    kind: Mapped[str] = mapped_column(Text)
+    module_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(
+        Text, server_default=text("'pending'")
+    )
+    validator_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUIDpk, ForeignKey("users.id"), nullable=True
+    )
+    validated_at: Mapped[dt.datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    context: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    created_at: Mapped[dt.datetime] = mapped_column(
+        TIMESTAMP(timezone=True), server_default=text("now()")
+    )
+    __table_args__ = (
+        CheckConstraint(
+            "kind IN ('human','auto')",
+            name="checkpoint_kind_chk",
+        ),
+        CheckConstraint(
+            "status IN ('pending','approved','rejected')",
+            name="checkpoint_status_chk",
+        ),
+    )
+
+
+class AgentTaskRecord(Base):
+    """Ligne `agent_task` — persistance PostgreSQL d'une AgentTask (P1a.5.1).
+
+    Une ligne par (run, module, tentative) (conception §5.1b) : identité
+    stable (`id` = AgentTask.id = job_id arq), idempotence par clé dérivée
+    `"{phase_execution_id}:{module_id}:{attempt}"`, historique des tentatives
+    conservé (une nouvelle tentative est une NOUVELLE ligne, jamais la
+    ré-ouverture d'une ligne terminée — A1, §7.1-3). PostgreSQL fait foi
+    (DEC-002) : la tâche est persistée AVANT sa soumission à Arq ;
+    Redis/arq ne sont que le plan d'exécution. Opérations :
+    app/services/agent_tasks.py ; machine à états : phase_state.py.
+    """
+
+    __tablename__ = "agent_task"
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUIDpk, primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    phase_execution_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDpk, ForeignKey("phase_execution.id", ondelete="CASCADE")
+    )
+    engagement_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDpk, ForeignKey("engagements.id", ondelete="CASCADE")
+    )
+    workflow_execution_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUIDpk, ForeignKey("workflow_execution.id"), nullable=True
+    )
+    module_id: Mapped[str] = mapped_column(Text, ForeignKey("module_registry.id"))
+    agent_id: Mapped[str] = mapped_column(Text)
+    agent_version: Mapped[str | None] = mapped_column(Text, nullable=True)
+    attempt: Mapped[int] = mapped_column(Integer, server_default=text("1"))
+    status: Mapped[str] = mapped_column(Text, server_default=text("'pending'"))
+    idempotency_key: Mapped[str] = mapped_column(Text)
+    task_input: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    context_ref: Mapped[str | None] = mapped_column(Text, nullable=True)
+    enqueued_at: Mapped[dt.datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    started_at: Mapped[dt.datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    finished_at: Mapped[dt.datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    result_ref: Mapped[str | None] = mapped_column(Text, nullable=True)
+    assets_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    fencing_epoch: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending','queued','running','done','failed','killed',"
+            "'partial','cancelled','unknown','skipped')",
+            name="agent_task_status_chk",
+        ),
+        UniqueConstraint(
+            "phase_execution_id",
+            "module_id",
+            "attempt",
+            name="agent_task_phase_module_attempt_uq",
+        ),
+        UniqueConstraint("idempotency_key", name="agent_task_idempotency_key_uq"),
+        Index("agent_task_phase_execution_status_ix", "phase_execution_id", "status"),
+    )
+
+
+class EgressPolicyLog(Base):
+    """Journal Egress par run (P1a.5.1, conception §5.1c).
+
+    Allocation monotone de `policy_version` (`SELECT COALESCE(MAX(...),0)+1`
+    dans la transaction de run) et preuve persistante
+    publication/activation/révocation (A3/A4/A7). Le volume publié reste la
+    preuve physique ; ce journal ne la remplace pas. L'allocation effective
+    et le cycle d'accusés relèvent de P1a.5.3.
+    """
+
+    __tablename__ = "egress_policy_log"
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    engagement_id: Mapped[uuid.UUID] = mapped_column(
+        UUIDpk, ForeignKey("engagements.id", ondelete="CASCADE")
+    )
+    policy_version: Mapped[int] = mapped_column(Integer)
+    policy_id: Mapped[uuid.UUID] = mapped_column(UUIDpk)
+    content_hash: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(Text)
+    published_at: Mapped[dt.datetime] = mapped_column(
+        TIMESTAMP(timezone=True), server_default=text("now()")
+    )
+    activated_at: Mapped[dt.datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    ack_content_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
+    revoked_at: Mapped[dt.datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    deactivated_at: Mapped[dt.datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True
+    )
+    run_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUIDpk, ForeignKey("phase_execution.id"), nullable=True
+    )
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('published','revoked','expired','failed')",
+            name="egress_policy_log_status_chk",
+        ),
+        UniqueConstraint(
+            "engagement_id",
+            "policy_version",
+            name="egress_policy_log_engagement_version_uq",
+        ),
+    )
+
+
 @dataclass(frozen=True)
 class ModuleSeed:
     id: str
@@ -451,6 +758,10 @@ RECON_MODULE_SEEDS: tuple[ModuleSeed, ...] = (
         version="2026.08",
         enabled_by_default=True,
         config_json={
+            # Attestation locale explicite (C-R1a) : `tools: []` seul ne
+            # suffit plus à classer non-réseau — ce mapping CVE local est
+            # le seul module seedé sans aucun outil ni déclencheur réseau.
+            "requires_network": False,
             "tools": [],
             "llm_step": False,
             "produces": ["cve.candidate"],

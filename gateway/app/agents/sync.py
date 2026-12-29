@@ -59,7 +59,7 @@ class AgentSpecSyncer:
             prompt_system=spec.prompt_system,
             modules=spec.modules,
             tools_mcp=spec.tools_mcp,
-            permissions=spec.permissions.model_dump(),
+            permissions=spec.permissions.model_dump(exclude_none=True),
             depends_on=spec.depends_on,
             llm_config=spec.llm_config.model_dump(exclude_none=True),
             config_schema=spec.config_schema.model_dump(),

@@ -365,7 +365,10 @@ docker compose exec worker env | grep -i postgres         # doit être vide
 
 ## Limites connues (honnêtes, pour E3a)
 
-- **DNS non filtré par nom** : le résolveur contrôlé (`dnsmasq`) résout
+- **DNS non filtré par nom** *(état E3a — supplanté par le mode dynamique
+  B5.2.1/B5.2.3 : le filtrage par nom A∪B est désormais actif, voir la
+  section « DNS : filtrage A∪B, réponses IP privées et rebinding » ci-dessous)* :
+  le résolveur contrôlé (`dnsmasq`) résout
   actuellement n'importe quel domaine ; le contrôle réel se fait en aval,
   sur la connexion (Host/SNI + nftables), pas sur la résolution elle-même.
   Filtrer aussi les noms résolus (bloquer une résolution DNS vers un domaine
@@ -380,7 +383,316 @@ docker compose exec worker env | grep -i postgres         # doit être vide
   trafic arbitraire, et il n'est lui-même joignable par le worker que pour
   le protocole Redis (queue arq). Un abus applicatif de Redis comme canal de
   données (ex. faire transiter des octets arbitraires dans des clés/valeurs
-  pour qu'un autre composant les relaie ensuite) est une question de
+  et que le worker les relaie ensuite) est une question de
   confiance applicative sur le contrat de job (couverte par le Scope
   Enforcer et la chaîne d'audit, hors périmètre réseau d'E3a), pas une
   brèche dans la barrière d'egress elle-même.
+
+## DNS : filtrage A∪B, réponses IP privées et rebinding (B5.2.3, DEC-012)
+
+État vérifié (missions B5.2.3.1/B5.2.3.2, preuves reproductibles —
+`gateway/tests/dns_cname_probe_b5231.py`, `gateway/tests/dns_rebind_probe_b5232.py`,
+`gateway/tests/runtime_dns_b5231.py`, `gateway/tests/test_egress_dns_filtering.py`,
+`gateway/tests/test_egress_dns_rebinding.py`) ; comportement dnsmasq réel
+vérifié sur le binaire du sas (2.90) et l'hôte (2.91) — identique.
+
+### Filtrage par nom (B5.2.3.1)
+
+Le watcher écrit un fragment dnsmasq (`/etc/dnsmasq.d/egress.conf`) avec une
+ligne `server=/nom/<upstream>` par nom de la politique active A∪B (trié,
+dédupliqué) ; la conf dynamique (`dnsmasq-dynamic.conf`) porte `no-resolv`
+et **aucun serveur par défaut** : tout nom hors A∪B reçoit REFUSED sans
+transiter. Parité AAAA vérifiée. Réserve R1 (B5.2.3.1, conservée) : une
+chaîne CNAME **complète** fournie par l'amont récursif vers une cible HORS
+politique relaie l'adresse publique de cette cible (le mécanisme fragment ne
+filtre pas les enregistrements de réponse par nom propriétaire) ; les
+adresses **privées** de chaînes sont quant à elles refusées (ci-dessous).
+Décision propriétaire requise pour tout changement — aucune refonte engagée.
+
+### Réponses vers IP privées — contrat D2 (B5.2.3.2)
+
+En v1, **toute réponse DNS amont portant une adresse IP privée est refusée** ;
+aucune exception générale. Mécanisme : `bogus-priv` + `stop-dns-rebind`
+(toujours présents dans le fragment, y compris sans politique active).
+Comportement réel vérifié (dnsmasq 2.90/2.91) :
+
+- plages refusées dans les réponses : IPv4 privées (RFC1918), loopback,
+  link-local, et plages non routables/documentation (TEST-NET…) ; IPv6 :
+  ULA, link-local, loopback, adresses mappées vers un espace privé ;
+- forme du refus : la réponse est **vidée** (NOERROR/NODATA) — aucune adresse
+  interdite n'est remise au client ; une réponse mixte (adresse publique +
+  adresse privée) est entièrement vidée (fail-closed) ;
+- rebinding : motif « réponse publique à TTL court puis bascule vers IP
+  privée » refusé de façon déterministe (chaque réponse amont est revérifiée) ;
+- CNAME vers IP privée (chaîne complète ou saut suivant) : refusé ;
+- `rebind-localhost-ok` n'est **jamais** émis : le loopback reste refusé ;
+- reverse lookups : dans la conf dynamique, toute requête `in-addr.arpa` est
+  REFUSED sans transiter (aucune ligne `server=` ne les couvre). L'effet
+  bloquant documenté de `bogus-priv` n'a pas été observé sur les formes de
+  serveur explicites (2.90/2.91) ; la protection effective est `no-resolv`
+  + l'absence de serveur pour `in-addr.arpa`. `bogus-priv` reste au fragment
+  par contrat (défense en profondeur).
+
+**Conséquence documentée (D2, explicite)** : en v1, une cible interne
+légitime dont le nom ne résout que vers une IP privée (RFC1918, loopback,
+link-local) n'est **pas atteignable par résolution DNS contrôlée** (nftables
+bloque de toute façon les IP privées en aval — chaîne `forward` en deny).
+Seule exception autorisée : les enregistrements internes **explicites** de
+la conf dynamique (`host-record=redis,10.90.0.3` pour le flux file de jobs —
+les réponses locales ne sont pas des réponses amont, donc non soumises au
+contrat rebinding). Toute exception future pour des cibles internes
+légitimes serait une **décision du propriétaire** (nouveau contrat), pas une
+option d'implémentation.
+
+### `EGRESS_DNS_REBIND_OK` — alias de test uniquement
+
+- Réservé aux **alias de test explicitement autorisés** (environnement de
+  test local : `target.test`, `other.test` — aliases Docker résolus vers des
+  IP privées contrôlées). **Vide par défaut** (`docker-compose.yml` :
+  `${EGRESS_DNS_REBIND_OK:-}`) et **jamais peuplé en production** (DEC-011).
+- Chargement : variable d'environnement du sas uniquement →
+  `rebind_ok_from_environ` (validation stricte, garde B5.2.5.3) →
+  `_apply_runtime` → `write_dnsmasq_fragment(rebind_ok=...)` → une ligne
+  `rebind-domain-ok=/<alias>/` par entrée. **Jamais issue de la politique
+  publiée** (le modèle `EgressPolicy` n'a aucun champ de ce type ; le volume
+  partagé ne peut pas la porter).
+- Effet vérifié : pour un domaine exempté, les réponses amont à IP privée
+  sont autorisées (contrat des tests locaux) ; l'exemption **ne supprime
+  pas** le filtrage par nom A∪B (couches indépendantes : un alias exempté
+  mais hors politique reste REFUSED — vérifié en stack live).
+- **Garde de production B5.2.5.3 (fail-closed, trois points)** :
+  `entrypoint.sh` (avant tout service), `egress_watcher.main()` (retour 2 au
+  démarrage) et `_apply_runtime` (refus avant écriture du fragment, état
+  précédent conservé). Classification par `EGRESS_ENVIRONMENT` : absente ⇒
+  `production` ; valeur hors {production, development, test} ⇒ refus.
+  `EGRESS_DNS_REBIND_OK` absente/vide ⇒ aucun effet, tout environnement ;
+  non vide hors `test` explicite (production ET développement) ⇒ refus de
+  démarrage. En `test`, seuls les alias DNS minuscules sous `.test`
+  (RFC 6761) sont acceptés ; whitespace-only, jeton vide, espace interne,
+  `/`, `;`, wildcard ou casse différente ⇒ refus. Le générateur pur
+  `write_dnsmasq_fragment` reste inchangé (recopie les entrées validées qui
+  lui sont fournies — contrat B5.2.3.2 et ses probes directs préservés).
+  La menace réaliste reste l'environnement opérateur (confiance), jamais la
+  politique ni le volume ; aucun mécanisme ne permet d'activer l'exception
+  pour un nom hors `.test`, même en posant `EGRESS_ENVIRONMENT=test`.
+
+## Cache DNS, révocation et fenêtres de transition (B5.2.3.3)
+
+État vérifié : `gateway/tests/test_egress_dns_cache_b5233.py` (73 tests avec
+les suites DNS B5.2.3.1/.2), `gateway/tests/dns_cache_probe_b5233.py` (dnsmasq
+réel 2.90/2.91, 20/20) et `gateway/tests/runtime_dns_b5233.py` (stack Docker
+live, 32/32).
+
+### Cache positif, NODATA et redémarrage
+
+- `dnsmasq-dynamic.conf` porte `no-negcache` (hors fragment, pour conserver
+  l'ordre exact du contrat `write_dnsmasq_fragment`) : le cache **positif**
+  reste actif (TTL amont respecté), les réponses NODATA/NXDOMAIN ne sont plus
+  mémorisées.
+- Sonde `dns_cache_probe_b5233.py` : sans `no-negcache`, une chaîne CNAME
+  seule (P2/R2) ou une cible hors politique vue en CNAME (R3) était mémorisée
+  en NODATA et masquait la requête A directe suivante ; avec `no-negcache`,
+  la cible directe autorisée résout, la cible hors politique reçoit
+  `REFUSED` sans interrogation amont, le cache positif reste actif et son
+  expiration réinterroge l'amont. Redémarrer dnsmasq avec le **même**
+  fragment vide le cache (l'amont est réinterrogé avant le TTL) ; redémarrer
+  vers le fragment deny refuse immédiatement malgré un TTL long ; un
+  remplacement de politique ne laisse aucun ancien nom résoluble.
+- TTL résiduel côté client : un client ayant reçu une réponse A peut la
+  conserver jusqu'à son TTL (observé **600 s** sur le DNS Docker) même après
+  révocation — c'est une borne du protocole, pas une fenêtre serveur. La
+  révocation redémarre dnsmasq (cache serveur vidé, PID changé) et
+  l'application Egress bloque les connexions actives (DEC-010) ; un client
+  qui ignorerait le refus DNS ne contourne pas le filtrage Host/SNI. R1
+  (chaîne CNAME complète vers cible publique hors politique fournie par
+  l'amont) reste inchangée ; R5 et la preuve réseau Worker→Egress restent
+  hors périmètre.
+
+### Transitions, rollback et mesures
+
+- Ordre d'application : écriture de l'état et des mappes nginx (prises en
+  compte seulement au reload), coupure active d'abord pour révocation, puis
+  `nginx -t`, `nginx -s reload`, écriture atomique du fragment dnsmasq, puis
+  `SIGTERM` et redémarrage dnsmasq. En activation, l'ancienne politique reste
+  en vigueur jusqu'au reload (aucun élargissement anticipé) ; en
+  révocation/expiration, les mappes vidées/deny sont appliquées au reload et
+  le fragment deny remplace les `server=` avant que dnsmasq ne redémarre. Le
+  fragment n'est jamais écrit avant un reload valide ; une erreur à une étape
+  restaure l'état actif, le plancher et les artefacts précédents
+  (`_set_active`), journalise l'alerte et laisse le watcher réessayer
+  (`REJECTED`/retry) au cycle suivant.
+- Mesures stack live du 26/12/2026 (hôte de développement, incluant polling
+  watcher 2 s et surcoût Docker) :
+  - activation : publication → première résolution `target.test` en
+    **6,70 s** (TTL réponse 600 s) ; `blocked.example.org` et `other.test`
+    REFUSED, cache positif confirmé dans le journal dnsmasq ;
+  - révocation publiée pendant le bail : publication → `REFUSED` en
+    **4,48 s** (PID dnsmasq 84 → 167), alors que le TTL résiduel était 600 s ;
+    fragment sans `server=`, `active.json` sans engagement ;
+  - expiration (TTL politique 10 s, bail 20 s) : `REFUSED` **6,85 s** après
+    `expires_at` (PID 167 → 238), deny durable, `blocked.example.org` REFUSED.
+  - Ces durées ne sont pas un engagement temps réel : elles sont bornées par
+    l'intervalle de polling (2 s), les opérations nginx/dnsmasq et la
+    planification Docker ; aucune fenêtre permissive n'a été observée
+    (prévol et deny REFUSED, mappes vidées avant reload, redémarrage dnsmasq
+    avant retour `REFUSED`). Les seuils du harnais (< 10 s activation et
+    révocation, < 12 s expiration) sont des garde-fous de test locaux.
+
+## Résilience dnsmasq et amont DNS (B5.2.3.4)
+
+État vérifié : `gateway/tests/test_egress_dns_resilience_b5234.py`,
+`gateway/tests/dns_resilience_probe_b5234.py` (dnsmasq réel isolé) et
+`gateway/tests/runtime_dns_b5234.py` (stack Docker live). Décision D4 v1 :
+**un seul upstream**, littéral IPv4 ou IPv6 avec port optionnel `#port`
+(`EGRESS_DNS_UPSTREAM`, défaut documenté `9.9.9.9`). Aucun second résolveur,
+aucun fallback automatique, aucun serveur par défaut dans dnsmasq.
+
+### Validation stricte de `EGRESS_DNS_UPSTREAM`
+
+- Variable **non définie** → `9.9.9.9`. Variable **définie vide** → refus
+  explicite (pas de retour silencieux au défaut).
+- Accepté : littéral IPv4/IPv6 (`9.9.9.9`, `127.0.0.11`, `2001:db8::1`) avec
+  port optionnel `1..65535` (`127.0.0.1#5353`).
+- Refusé : espaces/contrôles, hostname, `/`, `,`, `@`, zone IPv6 `%`,
+  newline, port nul/hors bornes/non numérique, `#` multiples. La validation
+  intervient **avant** toute écriture `server=/nom/<upstream>/` (aucune
+  injection possible dans le fragment) et au démarrage du watcher : une
+  valeur invalide termine le processus avec le code `2` avant chargement de
+  la clé publique et sans création d'état.
+- Le chemin deny/révocation (`policy is None`) n'écrit aucun `server=` : il
+  reste appliqué même si `EGRESS_DNS_UPSTREAM` est invalide (le deny n'est
+  jamais bloqué par cette variable). En activation, une valeur invalide est
+  refusée fail-closed : le fragment deny précédent est conservé et l'erreur
+  `amont DNS invalide` est journalisée.
+
+### Panne et reprise de l'amont
+
+Sonde dnsmasq réelle (`dns_resilience_probe_b5234.py`, amont UDP contrôlé) :
+
+- panne amont : une réponse positive déjà en cache reste servie jusqu'à son
+  TTL ; un nom non mis en cache échoue **fail-closed** (timeout, aucune
+  réponse positive inventée) ;
+- reprise de l'amont sur le même port : le nom non caché résout à nouveau
+  **sans redémarrage de dnsmasq** (le fragment n'a pas changé), donc sans
+  vidage ni fenêtre permissive ;
+- redémarrage sur fragment deny : ancien nom `REFUSED`, zéro interrogation
+  amont ; remplacement de politique : ancien nom `REFUSED`, nouveau nom
+  résout.
+
+### Panne et supervision de dnsmasq
+
+- `entrypoint.sh` supervise dnsmasq dans une boucle `while true` sous
+  `set -euo pipefail` : un retour non nul (y compris SIGKILL, code 137) est
+  capturé (`_dnsmasq_rc=$?` / `||`), journalisé, puis dnsmasq est relancé
+  après 0,2 s **sans** tuer les autres services critiques ni arrêter le
+  conteneur. Le fragment courant (deny ou politique active) est réappliqué
+  au redémarrage ; une politique active reste donc filtrée A∪B après panne.
+- `_terminate_dnsmasq` gère aussi les pannes d'arrêt : PID lu du pidfile puis
+  repli `pgrep -x dnsmasq` ; pidfile absent/obsolète → processus réel
+  retrouvé et arrêté ; `pgrep` rc 1 + sortie vide → déjà arrêté (succès) ;
+  erreur réelle (permission, signal refusé, binaire absent) →
+  `EgressApplyError` journalisée, jamais de faux succès.
+- Redémarrage planifié après changement de politique : `SIGTERM` puis
+  relance (PID changé, cache vidé) ; en cas de PIDfile obsolète, le repli
+  `pgrep` empêche l'échec de révocation.
+- Mesure runtime stack live (`runtime_dns_b5234.py`, 22/22) : après `SIGKILL`
+  réel (`os.kill`, code 0) de dnsmasq sous politique active, nouveau PID
+  observé en **0,71 s** (313 → 345), reconvergence DNS de `target.test` en
+  **0,39 s**, `blocked.example.org` reste `REFUSED`, nginx (master et worker)
+  et le compteur de redémarrage du conteneur restent inchangés, puis la
+  révocation restaure le deny (`REFUSED`, fragment et `active.json` vidés).
+  Les valeurs invalides testées (`""`, `resolver.example.com`, `9.9.9.9/24`)
+  terminent le watcher avec le code `2` sans créer d'état.
+
+Limites conservées : R1 (chaîne CNAME complète fournie par l'amont vers une
+cible publique hors politique), R5 (`EGRESS_DNS_REBIND_OK` → B5.2.5.3) et
+preuve réseau complète Worker→Egress pour réponses privées restent hors
+périmètre B5.2.3.4. Les durées observées ne sont pas un engagement temps
+réel (polling watcher 2 s et planification Docker). Procédures
+opératoires : `docs/RUNBOOK.md` §7.
+
+## DoH/DoT : frontière du sas (B5.2.5.4, DEC-010/DEC-012 D5)
+
+**Ne jamais présenter ce dispositif comme un blocage universel du DoH.**
+Le sas ne termine pas TLS, ne déchiffre rien et n’injecte aucune CA dans
+le worker : il ne voit que le SNI en clair du ClientHello (`ssl_preread`)
+et relaie les octets bruts. Le DoH est donc indiscernable d’un HTTPS pour
+lui — seul le SNI décide, jamais le contenu, jamais une liste de
+fournisseurs DoH à bloquer.
+
+| Trafic depuis le worker | Mécanisme | Résultat |
+|---|---|---|
+| DNS classique :53 (udp/tcp) | redirect nftables → dnsmasq:5353, filtrage par nom A∪B | autorisé/refusé selon politique |
+| DNS classique vers résolveur public (`dig @1.1.1.1`) | même redirect :53 (l’IP destination est inopérante) | intercepté par le sas contrôlé |
+| DoT TCP :853 | aucun redirect ; `forward policy drop` | bloqué (y compris `dig +tls`) |
+| HTTPS :443, SNI autorisé | redirect → nginx stream, relayé brut | autorisé |
+| DoH :443, SNI autorisé | identique à HTTPS (ex. `target.test`) | **passe — limite de contrat DEC-010 assumée** |
+| DoH/HTTPS :443, SNI hors politique | map par défaut `127.0.0.1:1` | refusé, journalisé (`sni=… upstream=127.0.0.1:1`) |
+| IP directe :443 (CDN…) + SNI forcé | l’IP cliente est ignorée après redirect ; l’upstream autorisé est re-résolu **par nom** via dnsmasq | aucun fallback sur l’IP choisie |
+| SNI absent ou illisible (ECH) | même défaut de map que le SNI inconnu | refusé |
+
+Limites honnêtes, conservées :
+
+- **ECH réel non reproductible localement** : l’API `ssl` stdlib ne génère
+  pas d’ECH ; le cas reproductible « SNI absent » (`https_nosni`) emprunte
+  exactement le même chemin nginx (défaut de la map). Un ECH dont le SNI
+  externe visible serait un nom autorisé passerait opaque, comme tout
+  HTTPS vers ce SNI — c’est la limite DEC-010, pas un contournement
+  introduit. Aucune terminaison TLS n’est introduite pour « voir dedans ».
+- **DoH sur SNI autorisé = passe** (y compris vrai client RFC 8484,
+  `doh_wire`/`doh_wire_ip`) : comportement voulu du contrat gelé.
+- Outils du worker : `dig` expose `+tls` (DoT) — le wrapper ne l’invoque
+  jamais (audit `test_dns_resolver_contract.py`) et le réseau bloque :853
+  quel que soit l’outil ; `dnsx`/`subfinder`/`httpx` n’ont aucun résolveur
+  public codé en dur par défaut. Le filet réseau vaut pour tout outil,
+  présent ou futur, qui tenterait un résolveur codé en dur.
+
+Preuves (niveaux distincts, DEC-012 D6) :
+
+- **Unitaire** : `gateway/tests/test_egress_doh_dot_b5254.py` (contrat
+  statique nftables/nginx/dnsmasq : redirects limités à 53/80/443, aucun
+  :853, défaut SNI `127.0.0.1:1`, aucune terminaison TLS, aucune liste de
+  fournisseurs) et `test_dns_resolver_contract.py` (wrappers).
+- **Runtime Docker** : `gateway/tests/runtime_dns_b5236.py` — cibles
+  **locales contrôlées uniquement** (`egress-test-target` + extension DoH
+  RFC 8484 de `e2e_target_server.py`, SNI forcés via `e2e_worker_check.py`
+  modes `doh`/`doh_wire`/`doh_wire_ip`/`https_ip`/`https_nosni`/`direct`) ;
+  câblé au job CI `egress-runtime-docker` après le harnais b5219 (qui
+  crée l’engagement de test) et rejouable via `make egress-doh-runtime`.
+  Aucun service DoH public externe n’est requis ni invoqué : les refus
+  « hors politique » sont démontrés sur des noms/IP forcés vers le sas,
+  pas contre Cloudflare/Google réels.
+
+### Reproduction
+
+```bash
+# Tests unitaires/intégration (B5.2.3.1 à B5.2.3.4)
+cd gateway
+pytest tests/test_egress_dns_resilience_b5234.py \
+  tests/test_egress_dns_cache_b5233.py tests/test_egress_watcher.py \
+  tests/test_egress_dns_filtering.py tests/test_egress_dns_rebinding.py -q
+
+# Sondes dnsmasq réelles (sans Docker)
+cd ..
+PYTHONPATH=gateway python3 gateway/tests/dns_resilience_probe_b5234.py
+PYTHONPATH=gateway python3 gateway/tests/dns_cache_probe_b5233.py
+
+# Runtime stack live : reconstruire puis relancer AVEC les variables de test
+docker compose build egress-gateway
+EGRESS_DYNAMIC=1 EGRESS_WATCHER_ENABLED=1 EGRESS_DNS_UPSTREAM=127.0.0.11 \
+EGRESS_DNS_REBIND_OK=target.test,other.test \
+  docker compose up -d --no-deps --force-recreate egress-gateway
+python3 gateway/tests/runtime_dns_b5234.py
+python3 gateway/tests/runtime_dns_b5233.py
+# B5.2.5.4 (frontière DoH/DoT) : EGRESS_ENVIRONMENT=test requis (garde
+# B5.2.5.3) et engagement de test ENG_A déjà créé (setup du harnais b5219)
+EGRESS_DYNAMIC=1 EGRESS_WATCHER_ENABLED=1 EGRESS_DNS_UPSTREAM=127.0.0.11 \
+EGRESS_ENVIRONMENT=test EGRESS_DNS_REBIND_OK=target.test,other.test \
+  docker compose up -d --no-deps --force-recreate egress-gateway
+python3 gateway/tests/runtime_dns_b5236.py   # ou : make egress-doh-runtime
+```
+
+Attention : relancer `egress-gateway` sans `EGRESS_DYNAMIC=1` et
+`EGRESS_WATCHER_ENABLED=1` repasse sur la conf dnsmasq statique et désactive
+le watcher ; penser aussi à `worker-netinit` si la route du worker a disparu
+(voir le piège en tête de ce fichier).

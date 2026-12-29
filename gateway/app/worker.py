@@ -1,4 +1,4 @@
-"""Worker arq isolé — E1 (plomberie) + E3b (subfinder réel) + E3 final (httpx réel).
+"""Worker arq isolé — E1 (plomberie) + E3b (subfinder réel) + E3 final (httpx réel) + AgentTask.
 
 Ce worker ne connaît QUE Redis (pas de credentials PostgreSQL, pas de secret).
 Il exécute une commande via un tableau d'arguments typé (jamais `shell=True`),
@@ -12,44 +12,139 @@ d'egress (E3a), jamais en direct (le worker n'a aucune route Internet
 directe) : subfinder par l'allowlist B (sources OSINT), httpx par l'allowlist
 A (cible in-scope de l'engagement). Les trois tâches partagent le même modèle
 d'exécution (`_run_subprocess`) : timeout + kill switch identiques.
+
+`run_agent_task` exécute une AgentTask complète : récupère le contexte,
+vérifie les permissions, exécute le module autorisé, retourne un AgentResult.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import logging
+import os
+import signal
 import time
+import uuid
 from typing import Any
 
 from arq.connections import RedisSettings
 from redis.asyncio import Redis
+from redis.exceptions import RedisError
 
+from app.agents.contracts import (
+    AgentContext,
+    AgentError,
+    AgentResult,
+    AgentResultStatus,
+    AgentTask,
+)
 from app.core.config import settings
+from app.execution.arq_adapter import (
+    AGENT_TASK_CANCEL_PREFIX,
+    _agent_context_key,
+)
+from app.execution.agent_task_gate import AgentTaskGate
+from app.execution.worker_resilience import (
+    ResilientWorker,
+    resume_refusal_reason,
+)
+from app.execution.worker_tool_adapter import WorkerToolAdapter
+from app.modules.recon_m1_osint import OSINTModule
+from app.modules.recon_m2_subdomains import SubdomainModule
+from app.security.agent_permissions import AgentPermissionError, AgentPermissions
+from app.security.egress_lock import fencing_current
 
 _CANCEL_POLL_SECONDS = 0.2
 _MAX_STDOUT_BYTES = 64 * 1024
+
+# Tâches de coupure de groupe planifiées en arrière-plan (cas annulation :
+# voir `_schedule_group_kill`). Référence forte obligatoire — asyncio ne
+# conserve que des références faibles sur les tâches fire-and-forget.
+_BACKGROUND_KILLS: set[asyncio.Task[None]] = set()
+
+
+def _schedule_group_kill(proc: asyncio.subprocess.Process) -> None:
+    """Planifie la coupe du groupe de processus sans point d'attente.
+
+    Utilisé sur les chemins où aucun `await` n'est fiable (annulation en
+    cours, `finally`) : la coupe (SIGTERM borné, SIGKILL, reap) s'achève en
+    tâche de fond — aucun orphelin même si la tâche englobante meurt
+    (B5.2.5.1).
+    """
+    task = asyncio.ensure_future(_kill_process_group(proc))
+    _BACKGROUND_KILLS.add(task)
+    task.add_done_callback(_BACKGROUND_KILLS.discard)
 
 
 def _cancel_key(job_id: str) -> str:
     return f"job:cancel:{job_id}"
 
 
-async def _watch_cancel(redis: Redis, key: str) -> None:
-    """Boucle jusqu'à ce que le kill switch soit posé par la gateway."""
+async def _watch_stop(
+    redis: Redis, key: str, fencing: dict[str, Any] | None = None
+) -> str:
+    """Surveille annulation, kill switch global et validité du fencing.
+
+    Retourne la raison d'arrêt. Poll à période fixe (0.2 s, alignée sur
+    le watchdog de bail) : toute indisponibilité Redis rend le fencing
+    non confirmé => arrêt fail-closed avec raison explicite
+    ``redis_unavailable`` (B5.2.5.1) — jamais de poursuite d'opération
+    réseau sans autorisation vérifiable.
+    """
     while True:
-        if await redis.get(key):
-            return
+        try:
+            if await redis.get(key):
+                return "cancelled"
+            if await redis.get("system:kill_switch"):
+                return "kill_switch"
+            if fencing is not None and not await fencing_current(redis, fencing):
+                return "fencing_lost"
+        except (RedisError, OSError):
+            # Redis injoignable : autorisation non vérifiable => arrêt.
+            return "redis_unavailable"
         await asyncio.sleep(_CANCEL_POLL_SECONDS)
 
 
+async def _watch_cancel(redis: Redis, key: str) -> None:
+    """Compat : boucle jusqu'à ce que le kill switch soit posé par la gateway."""
+    await _watch_stop(redis, key)
+
+
+async def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
+    """SIGTERM au groupe, grâce bornée, SIGKILL, puis reap (aucun orphelin)."""
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        try:
+            proc.terminate()
+        except ProcessLookupError:
+            return
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=2.0)
+        return
+    except TimeoutError:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        proc.kill()
+    await proc.wait()
+
+
 async def _run_subprocess(
-    ctx: dict[str, Any], args: list[str], timeout_seconds: float
+    ctx: dict[str, Any],
+    args: list[str],
+    timeout_seconds: float,
+    fencing: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Exécute une commande (args typés) et renvoie un résultat normalisé.
 
-    Résultat : {status, stdout, exit_code, duration_ms}. status ∈
-    {done, failed, killed}. Surveille en parallèle le kill switch posé par la
-    gateway dans Redis (clé `job:cancel:<job_id>`). Ne touche jamais la base ;
-    le réseau éventuellement ouvert par `args` passe par le sas d'egress (E3a),
+    Résultat : {status, stdout, exit_code, duration_ms, error}. status ∈
+    {done, failed, killed}. Surveille en parallèle annulation, kill switch
+    global et perte du fencing Egress (poll 0.2 s) ; toute perte tue le
+    **groupe de processus** (SIGTERM borné puis SIGKILL, reap). Le réseau
+    éventuellement ouvert par `args` passe par le sas d'egress (E3a),
     jamais en direct — le worker n'a aucune route Internet propre.
     """
     redis: Redis = ctx["redis"]
@@ -57,19 +152,56 @@ async def _run_subprocess(
     key = _cancel_key(job_id)
     start = time.monotonic()
 
-    proc = await asyncio.create_subprocess_exec(
-        *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
-    )
+    # Garde de reprise après perte Redis (B5.2.5.1) : un job enfilé avant
+    # une perte connue et porteur d'aucun fencing vérifiable est refusé avec
+    # un résultat explicite — aucun processus n'est lancé (reprise réseau
+    # aveugle impossible). Un job porteur d'un fencing poursuit vers la
+    # revérification existante ci-dessous (fail-closed).
+    refusal = resume_refusal_reason(ctx, fencing)
+    if refusal is not None:
+        return {
+            "status": "killed",
+            "stdout": "",
+            "exit_code": None,
+            "duration_ms": 0,
+            "error": refusal,
+        }
+
+    if fencing is not None and not await fencing_current(redis, fencing):
+        return {
+            "status": "failed",
+            "stdout": "",
+            "exit_code": None,
+            "duration_ms": 0,
+            "error": "fencing_lost: bail Egress invalide ou périmé avant exécution",
+        }
+
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            start_new_session=True,
+        )
+    except (FileNotFoundError, PermissionError, OSError) as exc:
+        return {
+            "status": "failed",
+            "stdout": "",
+            "exit_code": None,
+            "duration_ms": int((time.monotonic() - start) * 1000),
+            "error": f"exécutable introuvable ou refusé : {exc}",
+        }
     comm_task: asyncio.Task[tuple[bytes, bytes | None]] = asyncio.ensure_future(proc.communicate())
-    watch_task: asyncio.Task[None] = asyncio.ensure_future(_watch_cancel(redis, key))
+    watch_task: asyncio.Task[str] = asyncio.ensure_future(_watch_stop(redis, key, fencing))
     try:
         done, _pending = await asyncio.wait(
             {comm_task, watch_task}, timeout=timeout_seconds, return_when=asyncio.FIRST_COMPLETED
         )
         duration_ms = int((time.monotonic() - start) * 1000)
 
-        if comm_task in done:
-            watch_task.cancel()
+        if comm_task in done and proc.returncode is not None:
+            if not watch_task.done():
+                watch_task.cancel()
             stdout_bytes, _ = comm_task.result()
             status = "done" if proc.returncode == 0 else "failed"
             return {
@@ -77,32 +209,73 @@ async def _run_subprocess(
                 "stdout": stdout_bytes[:_MAX_STDOUT_BYTES].decode("utf-8", errors="replace"),
                 "exit_code": proc.returncode,
                 "duration_ms": duration_ms,
+                "error": None if status == "done" else f"exit_code={proc.returncode}",
             }
 
-        killed_by_cancel = watch_task in done
-        comm_task.cancel()
-        watch_task.cancel()
-        proc.kill()
-        await proc.wait()
+        # Arrêt demandé (watch) ou timeout : coupure réelle du groupe.
+        reason = "timeout"
+        if watch_task in done:
+            try:
+                reason = watch_task.result()
+            except Exception:
+                reason = "fencing_lost"  # Redis injoignable pendant la surveillance
+        if not comm_task.done():
+            comm_task.cancel()
+        if not watch_task.done():
+            watch_task.cancel()
+        await _kill_process_group(proc)
         return {
-            "status": "killed" if killed_by_cancel else "failed",
+            "status": "killed" if reason != "timeout" else "failed",
             "stdout": "",
             "exit_code": proc.returncode,
             "duration_ms": duration_ms,
+            "error": reason,
         }
     finally:
-        await redis.delete(key)
+        for t in (comm_task, watch_task):
+            if not t.done():
+                t.cancel()
+        if proc.returncode is None:
+            # Annulation (timeout arq `job_timeout`, abort, arrêt du worker)
+            # ou exception inattendue : couper quand même le groupe de
+            # processus — aucun orphelin, y compris les descendants
+            # (B5.2.5.1). La coupe s'achève en tâche de fond.
+            _schedule_group_kill(proc)
+        with contextlib.suppress(Exception, asyncio.CancelledError):
+            await redis.delete(key)
 
 
 async def run_noop(
-    ctx: dict[str, Any], args: list[str], timeout_seconds: float = 5.0
+    ctx: dict[str, Any],
+    args: list[str],
+    timeout_seconds: float = 5.0,
+    fencing: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """E1 : commande locale triviale et sûre, aucun réseau externe."""
-    return await _run_subprocess(ctx, args, timeout_seconds)
+    return await _run_subprocess(ctx, args, timeout_seconds, fencing)
+
+
+async def run_tool(
+    ctx: dict[str, Any],
+    args: list[str],
+    timeout_seconds: float = 60.0,
+    fencing: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Sous-job d'outil générique (B5.2.1.7) : argv produit par un wrapper M1/M2.
+
+    Même surveillance que les autres fonctions (annulation + fencing +
+    kill switch, coupure du groupe de processus). L'autorisation de
+    l'outil/cible a été revérifiée par `WorkerToolAdapter` à l'enqueue
+    et par le parent avant exécution.
+    """
+    return await _run_subprocess(ctx, args, timeout_seconds, fencing)
 
 
 async def run_subfinder(
-    ctx: dict[str, Any], args: list[str], timeout_seconds: float = 60.0
+    ctx: dict[str, Any],
+    args: list[str],
+    timeout_seconds: float = 60.0,
+    fencing: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """E3b : exécute la commande produite par `SubfinderWrapper.build_args`.
 
@@ -110,11 +283,14 @@ async def run_subfinder(
     (JSON lines) est renvoyée telle quelle ; c'est la gateway qui la parse
     (`SubfinderWrapper.parse`) et persiste les sous-domaines découverts.
     """
-    return await _run_subprocess(ctx, args, timeout_seconds)
+    return await _run_subprocess(ctx, args, timeout_seconds, fencing)
 
 
 async def run_httpx(
-    ctx: dict[str, Any], args: list[str], timeout_seconds: float = 60.0
+    ctx: dict[str, Any],
+    args: list[str],
+    timeout_seconds: float = 60.0,
+    fencing: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """E3 final : exécute la commande produite par `HttpxWrapper.build_args`.
 
@@ -124,12 +300,407 @@ async def run_httpx(
     renvoyée telle quelle, c'est la gateway qui la parse (`HttpxWrapper.parse`)
     et persiste les hôtes vivants.
     """
-    return await _run_subprocess(ctx, args, timeout_seconds)
+    return await _run_subprocess(ctx, args, timeout_seconds, fencing)
+
+
+async def run_agent_task(
+    ctx: dict[str, Any], task_json: str, timeout_seconds: float = 300.0
+) -> dict[str, Any]:
+    """Exécute une AgentTask complète.
+
+    Étapes :
+    1. Désérialise l'AgentTask.
+    2. Récupère le AgentContext associé depuis Redis.
+    3. Vérifie l'intégrité du contexte (engagement, agent, task_id).
+    4. Vérifie le kill-switch global et l'annulation individuelle.
+    5. Vérifie que la cible et les outils sont autorisés par les permissions.
+    6. Instancie le module approprié avec un adaptateur d'exécution (InMemoryAdapter pour les sous-jobs).
+    7. Exécute le module et collecte les assets.
+    4. Retourne un AgentResult normalisé.
+
+    Le kill-switch global (`system:kill_switch`) et l'annulation individuelle
+    (`agent:task:cancel:<task_id>`) sont surveillés pendant l'exécution.
+    """
+    redis: Redis = ctx["redis"]
+    task_id_str: str = str(ctx["job_id"])
+    task_id = uuid.UUID(task_id_str)
+    cancel_key = f"{AGENT_TASK_CANCEL_PREFIX}{task_id_str}"
+    global_kill_key = "system:kill_switch"
+
+    start = time.monotonic()
+
+    # 1. Désérialiser l'AgentTask
+    try:
+        task = AgentTask.from_json(task_json)
+    except Exception as exc:
+        return _agent_result_error(task_id, task.agent_id if hasattr(task, 'agent_id') else "unknown", task.engagement_id if hasattr(task, 'engagement_id') else uuid.uuid4(), f"AgentTask invalide: {exc}")
+
+    # 1bis. Garde de reprise après perte Redis (B5.2.5.1) : une tâche enfilée
+    # avant une perte connue et sans fencing vérifiable n'est PAS reprise —
+    # reprise réseau aveugle refusée (fail-closed), résultat explicite.
+    fencing_input = task.input.get("egress_fencing")
+    refusal = resume_refusal_reason(
+        ctx, fencing_input if isinstance(fencing_input, dict) else None
+    )
+    if refusal is not None:
+        return _agent_result_error(
+            task_id,
+            task.agent_id,
+            task.engagement_id,
+            refusal,
+            AgentResultStatus.KILLED,
+        )
+
+    # 2. Récupérer le AgentContext (Redis indisponible => refus fail-closed
+    # explicite, B5.2.5.1 — jamais de poursuite sans état vérifiable)
+    context_key = _agent_context_key(task.context_ref)
+    try:
+        context_data = await redis.get(context_key)
+    except (RedisError, OSError) as exc:
+        return _agent_result_error(
+            task_id,
+            task.agent_id,
+            task.engagement_id,
+            f"Redis indisponible au démarrage de la tâche — refus fail-closed : {exc}",
+        )
+    if context_data is None:
+        return _agent_result_error(task_id, task.agent_id, task.engagement_id, f"Contexte agent introuvable: {task.context_ref}")
+
+    try:
+        context = AgentContext.from_json(context_data)
+    except Exception as exc:
+        return _agent_result_error(task_id, task.agent_id, task.engagement_id, f"Contexte invalide: {exc}")
+
+    # 3. Vérifier l'intégrité du contexte
+    if context.task_id != task.id:
+        return _agent_result_error(task_id, task.agent_id, task.engagement_id, "task_id du contexte ne correspond pas à la tâche")
+    if context.engagement_id != task.engagement_id:
+        return _agent_result_error(task_id, task.agent_id, task.engagement_id, "engagement_id du contexte ne correspond pas à la tâche")
+    if context.agent_id != task.agent_id:
+        return _agent_result_error(task_id, task.agent_id, task.engagement_id, "agent_id du contexte ne correspond pas à la tâche")
+
+    # 4/5. Vérifier le kill-switch global et l'annulation individuelle
+    # (Redis indisponible => refus fail-closed explicite, B5.2.5.1)
+    try:
+        if await redis.get(global_kill_key):
+            return _agent_result_error(task_id, task.agent_id, task.engagement_id, "Kill-switch global actif")
+        if await redis.get(cancel_key):
+            return _agent_result_error(task_id, task.agent_id, task.engagement_id, "Tâche annulée")
+    except (RedisError, OSError) as exc:
+        return _agent_result_error(
+            task_id,
+            task.agent_id,
+            task.engagement_id,
+            f"Redis indisponible à la vérification d'annulation — refus fail-closed : {exc}",
+        )
+
+    # 6. Récupérer les permissions du contexte
+    permissions_data = context.permissions
+    if not isinstance(permissions_data, dict) or not permissions_data:
+        return _agent_result_error(task_id, task.agent_id, task.engagement_id, "Permissions absentes du contexte")
+
+    try:
+        permissions = AgentPermissions.model_validate(permissions_data)
+    except Exception as exc:
+        return _agent_result_error(task_id, task.agent_id, task.engagement_id, f"Permissions invalides: {exc}")
+
+    # 7. Vérifier la cible
+    target = task.input.get("target")
+    targets = task.input.get("targets", [])
+    if target:
+        if not _target_allowed(target, permissions):
+            return _agent_result_error(task_id, task.agent_id, task.engagement_id, f"Cible non autorisée: {target}")
+    for t in targets:
+        if not _target_allowed(t, permissions):
+            return _agent_result_error(task_id, task.agent_id, task.engagement_id, f"Cible non autorisée: {t}")
+
+    # 8. Vérifier les outils demandés
+    module_id = task.input.get("module_id")
+    module_config = task.input.get("module_config", {})
+    requested_tools = module_config.get("tools", [])
+    for tool in requested_tools:
+        if tool not in permissions.allowed_tools:
+            return _agent_result_error(task_id, task.agent_id, task.engagement_id, f"Outil non autorisé: {tool}")
+
+    # 8bis. Fencing Egress (B5.2.1.7) : si le parent porte un fencing, il
+    # doit être courant **maintenant** (Redis injoignable => refus).
+    # Sans fencing (chemin legacy sans verrou), comportement historique.
+    fencing = task.input.get("egress_fencing")
+    if fencing is not None:
+        if not isinstance(fencing, dict) or fencing.get("engagement_id") != str(
+            task.engagement_id
+        ):
+            return _agent_result_error(
+                task_id, task.agent_id, task.engagement_id,
+                "fencing Egress incohérent avec l'engagement de la tâche",
+            )
+        if not await fencing_current(redis, fencing):
+            return _agent_result_error(
+                task_id, task.agent_id, task.engagement_id,
+                "fencing Egress invalide ou périmé : exécution refusée (fail-closed)",
+            )
+
+    # 9. Gate local adossé aux permissions du parent (déjà autorisées par la
+    # Gateway) : les modules exigent un gate pour chaque outil ; celui-ci
+    # revérifie engagement/cible/outil contre les permissions du contexte
+    # Redis du parent — jamais contre les seuls arguments du module.
+    class _ParentGate(AgentTaskGate):
+        def __init__(self) -> None:
+            pass  # adossé au contexte parent, aucun accès DB propre
+
+        async def authorize(self, gate_task: Any, **_kwargs: Any) -> AgentPermissions:  # type: ignore[override]
+            if getattr(gate_task, "engagement_id", None) != task.engagement_id:
+                raise AgentPermissionError("gate worker : engagement incohérent")
+            gate_target = gate_task.input.get("target") if hasattr(gate_task, "input") else None
+            if gate_target and not _target_allowed(gate_target, permissions):
+                raise AgentPermissionError(f"gate worker : cible refusée {gate_target!r}")
+            gate_tool = gate_task.input.get("tool") if hasattr(gate_task, "input") else None
+            if gate_tool and gate_tool not in permissions.allowed_tools:
+                raise AgentPermissionError(f"gate worker : outil refusé {gate_tool!r}")
+            return permissions
+
+    parent_gate = _ParentGate()
+
+    # 8ter. Règles de scope pour les modules (B5.2.1.9) : le worker n'a
+    # AUCUN accès DB (DEC-008) — les règles viennent du contexte Redis
+    # stocké par le PhaseRunner (qui, lui, a la session DB et les a
+    # chargées via AgentTaskGate.load_scope_rules avant l'enqueue).
+    from app.security.scope import ScopeRule
+
+    scope_rules: list[ScopeRule] = []
+    for t in context.scope.allowed_targets:
+        scope_rules.append(ScopeRule(kind="domain", value=t, disposition="in_scope"))
+    for t in context.scope.excluded_targets:
+        scope_rules.append(ScopeRule(kind="domain", value=t, disposition="exclusion"))
+
+    # 10. Surveiller kill-switch et annulation pendant l'exécution
+    # Nous allons exécuter le module dans une tâche et surveiller en parallèle.
+    async def _execute_module() -> AgentResult:
+        # Sous-jobs réels via Arq (B5.2.1.7) : même pool Redis, fonction
+        # run_tool, révérification outil/cible/fencing à chaque enqueue.
+        adapter = WorkerToolAdapter(
+            RedisSettings.from_dsn(settings.redis_url),
+            permissions=permissions,
+            fencing=fencing if isinstance(fencing, dict) else None,
+            parent_task_id=task.id,
+            engagement_id=task.engagement_id,
+        )
+
+        # Instancier le module selon module_id
+        if module_id == "recon.m01_osint":
+            module: Any = OSINTModule(adapter, agent_task_gate=parent_gate)
+            assets = await module.run(
+                engagement_id=str(task.engagement_id),
+                scope_rules=scope_rules,
+                config={**module_config, "target": target or targets[0] if targets else ""},
+            )
+        elif module_id == "recon.m02_subdomains":
+            module = SubdomainModule(adapter, agent_task_gate=parent_gate)
+            assets = await module.run(
+                engagement_id=str(task.engagement_id),
+                scope_rules=scope_rules,
+                config={**module_config, "target": target or targets[0] if targets else "", "passive_only": module_config.get("passive_only", True)},
+            )
+        else:
+            return AgentResult.model_validate(
+                _agent_result_error(
+                    task_id, task.agent_id, task.engagement_id,
+                    f"Module non supporté: {module_id}",
+                )
+            )
+
+        await adapter.close()
+        # Construire AgentResult : les assets des modules (dicts normalisés
+        # kind/value ou fqdn) deviennent des AssetRef persistables côté
+        # Gateway (B5.2.1.9 : résultat persisté en fin de chaîne).
+        from app.agents.contracts import AssetRef
+
+        asset_refs: list[AssetRef] = []
+        for item in assets:
+            if not isinstance(item, dict):
+                continue
+            value = item.get("value") or item.get("fqdn")
+            if not value:
+                continue
+            kind = item.get("kind") or getattr(module, "default_kind", None) or "asset"
+            asset_refs.append(
+                AssetRef(
+                    kind=str(kind),
+                    value=str(value),
+                    metadata={
+                        k: v
+                        for k, v in item.items()
+                        if k not in ("kind", "value", "fqdn")
+                    },
+                )
+            )
+        return AgentResult(
+            task_id=task.id,
+            agent_id=task.agent_id,
+            engagement_id=task.engagement_id,
+            status=AgentResultStatus.DONE,
+            output={"module": module_id, "assets_count": len(asset_refs)},
+            assets_created=asset_refs,
+            findings_created=[],
+            hypotheses=[],
+            confidence=1.0,
+            duration_ms=int((time.monotonic() - start) * 1000),
+        )
+
+    # Exécuter avec surveillance kill-switch/annulation
+    exec_task = asyncio.create_task(_execute_module())
+    watch_task = asyncio.create_task(
+        _watch_agent_cancel(redis, cancel_key, global_kill_key, fencing)
+    )
+
+    try:
+        done, pending = await asyncio.wait(
+            {exec_task, watch_task},
+            timeout=timeout_seconds,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+
+        duration_ms = int((time.monotonic() - start) * 1000)
+
+        if exec_task in done:
+            watch_task.cancel()
+            result = exec_task.result()
+            result.duration_ms = duration_ms
+            return result.to_dict()
+
+        # Timeout ou kill-switch/annulation
+        exec_task.cancel()
+        watch_task.cancel()
+        try:
+            await exec_task
+        except asyncio.CancelledError:
+            pass
+
+        if watch_task in done:
+            return _agent_result_error(task_id, task.agent_id, task.engagement_id, "Tâche tuée (kill-switch ou annulation)", AgentResultStatus.KILLED)
+        else:
+            return _agent_result_error(task_id, task.agent_id, task.engagement_id, "Timeout", AgentResultStatus.FAILED)
+
+    except Exception as exc:
+        return _agent_result_error(task_id, task.agent_id, task.engagement_id, f"Erreur interne: {exc}")
+    finally:
+        # Redis peut être indisponible à ce stade (perte en cours de job) :
+        # la suppression de la clé d'annulation est best-effort — elle ne
+        # doit jamais faire échouer la finalisation du job (B5.2.5.1).
+        with contextlib.suppress(Exception, asyncio.CancelledError):
+            await redis.delete(cancel_key)
+
+
+async def _watch_agent_cancel(
+    redis: Redis,
+    cancel_key: str,
+    global_kill_key: str,
+    fencing: dict[str, Any] | None = None,
+) -> None:
+    """Surveille kill-switch, annulation individuelle et perte du fencing.
+
+    Redis injoignable => sortie immédiate : l'appelant traite la fin du
+    watcher comme un arrêt demandé (fail-closed, B5.2.5.1) — jamais de
+    poursuite d'exécution sans autorisation vérifiable.
+    """
+    while True:
+        try:
+            if await redis.get(cancel_key) or await redis.get(global_kill_key):
+                return
+            if fencing is not None and not await fencing_current(redis, fencing):
+                return
+        except (RedisError, OSError):
+            return
+        await asyncio.sleep(_CANCEL_POLL_SECONDS)
+
+
+def _target_allowed(target: str, permissions: AgentPermissions) -> bool:
+    """Vérifie qu'une cible est dans l'allowlist egress effective."""
+    if not permissions.scope_read or not permissions.egress_targets:
+        return False
+    from app.security.agent_permissions import _target_in_list
+    return _target_in_list(target, permissions.egress_targets)
+
+
+def _agent_result_error(
+    task_id: uuid.UUID,
+    agent_id: str,
+    engagement_id: uuid.UUID,
+    error: str,
+    status: AgentResultStatus = AgentResultStatus.FAILED,
+) -> dict[str, Any]:
+    """Construit un AgentResult d'erreur."""
+    result = AgentResult(
+        task_id=task_id,
+        agent_id=agent_id,
+        engagement_id=engagement_id,
+        status=status,
+        output={},
+        errors=[error],
+        error_details=[AgentError(code="agent_task_error", message=error)],
+        duration_ms=0,
+    )
+    return result.to_dict()
 
 
 class WorkerSettings:
-    functions = (run_noop, run_subfinder, run_httpx)
+    functions = (run_noop, run_subfinder, run_httpx, run_tool, run_agent_task)
     redis_settings = RedisSettings.from_dsn(settings.redis_url)
     max_jobs = 4
     job_timeout = 90
+    # D-09 (conception P1a.5.0 §13.2, arbitrage accepté) : conservation
+    # explicite du résultat Arq pendant 24 h. Vérifié sur arq 0.28.0
+    # installé : `enqueue_job` n'expose AUCUN paramètre `_keep_result`
+    # par job (ses **kwargs sont les arguments de la fonction appelée) ;
+    # la rétention est portée par le Worker (`Worker(keep_result=...)`,
+    # défaut 3600 s) ou par fonction (`@worker(keep_result=...)`). Le
+    # niveau Worker est donc le mécanisme réel et unique de D-09 ici.
+    # Le résultat durable (ligne agent_task + assets PG) reste distinct
+    # de ce résultat temporaire Redis.
+    keep_result = 86400
     allow_abort_jobs = True
+    # B5.2.5.1 : aucune réexécution automatique à l'aveugle. Le défaut arq
+    # (`retry_jobs=True`) re-file tout job interrompu par un CancelledError
+    # (timeout `job_timeout`, arrêt) et le relance sans revérification —
+    # dangereux pour une opération non idempotente. Désactivé : un job
+    # interrompu est finalisé en échec explicite ; la reprise n'existe que
+    # via la garde de reprise (resume_refusal_reason) ou le re-file par le
+    # propriétaire du travail (Gateway/PhaseRunner).
+    retry_jobs = False
+
+
+def create_resilient_worker() -> ResilientWorker:
+    """Construit le worker de production depuis `WorkerSettings`.
+
+    Même configuration que `arq app.worker.WorkerSettings`, mais avec le
+    `ResilientWorker` : le processus survit aux pertes Redis et se rétablit
+    automatiquement (B5.2.5.1) au lieu de se terminer sur la ConnectionError
+    de finalisation (réserve B5.2.1.9 §7 n°2).
+    """
+    from arq.worker import get_kwargs
+
+    # `get_kwargs` est annoté `dict[str, NameError]` dans arq 0.28 (annotation
+    # erronée en amont) : les erreurs arg-type de déballage sont un artefact
+    # du typage arq, pas de ce code.
+    return ResilientWorker(**get_kwargs(WorkerSettings))  # type: ignore[arg-type]
+
+
+def main() -> None:
+    """Point d'entrée du worker de production : `python -m app.worker`.
+
+    Reproduit la configuration de logging de la CLI `arq` (sinon les traces
+    job disparaîtraient) et l'étend aux loggers applicatifs : les traces de
+    résilience (pertes/rétablissement Redis, gardes de reprise) doivent être
+    visibles dans les logs du conteneur — exigence « trace exploitable »
+    (B5.2.5.1).
+    """
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s: %(levelname)s %(name)s: %(message)s",
+        datefmt="%H:%M:%S",
+    )
+    create_resilient_worker().run()
+
+
+if __name__ == "__main__":
+    main()

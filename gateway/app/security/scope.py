@@ -14,8 +14,9 @@ from __future__ import annotations
 import ipaddress
 import re
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 from urllib.parse import urlparse
 
 from sqlalchemy import select
@@ -44,6 +45,42 @@ class Decision:
     allowed: bool
     reason: str
     matched: str | None = None
+
+
+def coerce_scope_rules(raw_rules: Sequence[Any] | None) -> list[ScopeRule]:
+    """Convertit des règles de scope brutes en liste de ScopeRule validée."""
+    if raw_rules is None:
+        return []
+    if isinstance(raw_rules, (str, bytes, Mapping)):
+        raise ScopeViolationError("règles de scope invalides: séquence attendue")
+    rules: list[ScopeRule] = []
+    for item in raw_rules:
+        if isinstance(item, ScopeRule):
+            rule = item
+        elif isinstance(item, Mapping):
+            kind = item.get("kind")
+            value = item.get("value")
+            disposition = item.get("disposition")
+            chain = item.get("chain")
+            if (
+                kind not in ("domain", "ip", "cidr", "contract")
+                or not isinstance(value, str)
+                or not value.strip()
+                or disposition not in ("in_scope", "out_of_scope", "exclusion")
+                or (chain is not None and not isinstance(chain, str))
+            ):
+                raise ScopeViolationError("règle de scope invalide")
+            rule = ScopeRule(kind=kind, value=value.strip(), disposition=disposition, chain=chain)
+        else:
+            raise ScopeViolationError("règle de scope invalide")
+        if rule.kind not in ("domain", "ip", "cidr", "contract") or rule.disposition not in (
+            "in_scope",
+            "out_of_scope",
+            "exclusion",
+        ):
+            raise ScopeViolationError("règle de scope invalide")
+        rules.append(rule)
+    return rules
 
 
 def extract_host(target: str) -> str:

@@ -8,6 +8,13 @@ import tempfile  # noqa: E402
 
 os.environ.setdefault("FILE_VAULT_DIR", tempfile.mkdtemp())
 
+# S5 : les fixtures historiques contournent le lifespan (clients ASGI) ou
+# démarrent sans PostgreSQL (test_health) — le bail de contrôle y est
+# désactivé explicitement. Les tests d'intégration lifespan S5 réactivent
+# le bail via une fabrique injectée (`app.state.control_lock_factory`)
+# sur le PostgreSQL réel des fixtures.
+os.environ.setdefault("GATEWAY_CONTROL_LOCK_REQUIRED", "false")
+
 import pathlib  # noqa: E402
 import urllib.parse  # noqa: E402
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterator  # noqa: E402
@@ -17,7 +24,6 @@ import pgserver  # noqa: E402
 import psycopg  # noqa: E402
 import pytest  # noqa: E402
 import pytest_asyncio  # noqa: E402
-from alembic.config import Config  # noqa: E402
 from arq import worker as arq_worker  # noqa: E402
 from arq.connections import ArqRedis  # noqa: E402
 from fakeredis.aioredis import FakeAsyncRedisConnection  # noqa: E402
@@ -32,6 +38,7 @@ from sqlalchemy.ext.asyncio import (  # noqa: E402
 )
 
 from alembic import command  # noqa: E402
+from alembic.config import Config  # noqa: E402
 
 GATEWAY_DIR = pathlib.Path(__file__).resolve().parent.parent
 

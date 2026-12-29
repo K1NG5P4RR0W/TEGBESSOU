@@ -20,12 +20,14 @@ from typing import Literal
 
 from arq.connections import ArqRedis
 from arq.jobs import Job, JobStatus
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 from redis.exceptions import RedisError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import CurrentUser, get_arq_pool, get_current_user, get_session, require_role
+from app.core.config import egress_dynamic_enabled
+from app.core.control_lock import ControlLockLostError, assert_state_control_held
 from app.models.tables import Engagement
 from app.security import ratelimit
 from app.security.audit import append_audit
@@ -81,6 +83,22 @@ def _build_args(body: NoopTaskIn) -> list[str]:
     return ["/bin/sleep", str(body.seconds)]
 
 
+def _assert_control_held(request: Request) -> None:
+    """Autorité Gateway avant tout enqueue legacy (S5/§7.4) : bail perdu =
+    503 fail-closed, aucun job créé. Bail absent/désactivé : pas de gate
+    (voir `assert_state_control_held`)."""
+    try:
+        assert_state_control_held(request.app.state)
+    except ControlLockLostError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "autorité de contrôle Gateway perdue (fail-closed, S5) : "
+                "enqueue refusé, aucun job créé"
+            ),
+        ) from exc
+
+
 async def _get_engagement(session: AsyncSession, engagement_id: uuid.UUID) -> Engagement:
     eng = await session.get(Engagement, engagement_id)
     if eng is None:
@@ -102,6 +120,42 @@ async def _require_task(
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="tâche introuvable")
     return row
+
+
+async def _refuse_legacy_network_if_dynamic(
+    session: AsyncSession,
+    *,
+    engagement_id: uuid.UUID,
+    actor_id: uuid.UUID,
+    tool: str,
+) -> None:
+    """Garde D04/C6 (conception §12.3-2) : en mode Egress dynamique, les
+    enqueues legacy réseau (`subfinder`, `httpx`) sont refusés explicitement
+    (409 + audit) — le trafic réseau de production n'existe que via le
+    parcours officiel Run API -> RunDriver (DEC-010). `run_noop` (sans
+    réseau) n'est pas affecté. En mode statique, comportement legacy gelé
+    inchangé (migration complète : P1a.5.5)."""
+    if not egress_dynamic_enabled():
+        return
+    await append_audit(
+        session,
+        action="task.enqueue.refused_legacy",
+        actor_id=actor_id,
+        engagement_id=engagement_id,
+        target=tool,
+        params={
+            "egress_mode": "dynamic",
+            "reason": "legacy network path unavailable in dynamic egress mode",
+        },
+    )
+    await session.commit()
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail=(
+            "chemin legacy indisponible en mode dynamique Egress "
+            "— utiliser le parcours PhaseRunner"
+        ),
+    )
 
 
 async def _enforce_rate_limit(
@@ -167,10 +221,12 @@ def _task_out(row: dict[str, object]) -> TaskOut:
 async def enqueue_noop_task(
     engagement_id: uuid.UUID,
     body: NoopTaskIn,
+    request: Request,
     actor: CurrentUser = Depends(require_role("analyst")),
     session: AsyncSession = Depends(get_session),
     arq_pool: ArqRedis = Depends(get_arq_pool),
 ) -> TaskOut:
+    _assert_control_held(request)
     eng = await _get_active_engagement(session, engagement_id)
     await _enforce_rate_limit(arq_pool, session, engagement_id=engagement_id, actor_id=actor.id)
     args = _build_args(body)
@@ -201,13 +257,18 @@ async def enqueue_noop_task(
 async def enqueue_subfinder_task(
     engagement_id: uuid.UUID,
     body: SubfinderTaskIn,
+    request: Request,
     actor: CurrentUser = Depends(require_role("analyst")),
     session: AsyncSession = Depends(get_session),
     arq_pool: ArqRedis = Depends(get_arq_pool),
 ) -> TaskOut:
     """Met en file un job subfinder réel — passif, sources fixes sans clé
     (voir app/wrappers/subfinder.py), sortie réseau via le sas d'egress."""
+    _assert_control_held(request)
     eng = await _get_active_engagement(session, engagement_id)
+    await _refuse_legacy_network_if_dynamic(
+        session, engagement_id=engagement_id, actor_id=actor.id, tool="subfinder"
+    )
     await _enforce_rate_limit(arq_pool, session, engagement_id=engagement_id, actor_id=actor.id)
     try:
         await enforce_scope(
@@ -251,13 +312,18 @@ async def enqueue_subfinder_task(
 async def enqueue_httpx_task(
     engagement_id: uuid.UUID,
     body: HttpxTaskIn,
+    request: Request,
     actor: CurrentUser = Depends(require_role("analyst")),
     session: AsyncSession = Depends(get_session),
     arq_pool: ArqRedis = Depends(get_arq_pool),
 ) -> TaskOut:
     """Met en file un job httpx réel — ACTIF (touche la cible in-scope),
     sortie réseau via le sas d'egress (allowlist A, cible de l'engagement)."""
+    _assert_control_held(request)
     eng = await _get_active_engagement(session, engagement_id)
+    await _refuse_legacy_network_if_dynamic(
+        session, engagement_id=engagement_id, actor_id=actor.id, tool="httpx"
+    )
     await _enforce_rate_limit(arq_pool, session, engagement_id=engagement_id, actor_id=actor.id)
     try:
         await enforce_scope(

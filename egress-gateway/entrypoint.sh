@@ -11,6 +11,47 @@ set -euo pipefail
 : "${WORKER_NET_SUBNET:?WORKER_NET_SUBNET requis}"
 : "${EGRESS_POLICY_FILE:=/etc/egress/policy/allowlist-test.conf}"
 
+# --- 0. Garde de production EGRESS_DNS_REBIND_OK (B5.2.5.3, fail-closed) -----
+# AVANT tout démarrage (nftables, nginx, dnsmasq, watcher) : une valeur non
+# vide de EGRESS_DNS_REBIND_OK hors environnement de test explicite arrête
+# le conteneur. Classification : EGRESS_ENVIRONMENT absent ⇒ production
+# (défaut sûr) ; valeur hors {production,development,test} ⇒ arrêt. En
+# environnement test, la validation stricte des alias (nom DNS sous .test)
+# reste assurée par le watcher au démarrage et à chaque activation
+# (gateway/app/security/egress_watcher.py: rebind_ok_from_environ) — cette
+# garde shell est la première ligne, pas la seule.
+_EGRESS_ENV="${EGRESS_ENVIRONMENT:-production}"
+case "${_EGRESS_ENV}" in
+    production|development|test) ;;
+    *)
+        echo "[egress-gateway] REFUS fail-closed : EGRESS_ENVIRONMENT invalide (${_EGRESS_ENV}) — attendu : production, development ou test." >&2
+        exit 1
+        ;;
+esac
+if [ -n "${EGRESS_DNS_REBIND_OK:-}" ] && [ "${_EGRESS_ENV}" != "test" ]; then
+    echo "[egress-gateway] REFUS fail-closed : EGRESS_DNS_REBIND_OK non vide hors environnement de test explicite (EGRESS_ENVIRONMENT=${_EGRESS_ENV}). Vider la variable en production (garde B5.2.5.3)." >&2
+    exit 1
+fi
+
+# --- 0b. Garde canonique EGRESS_DYNAMIC (P1a.5.2-S5, R3) ----------------------
+# Convention commune Gateway/Egress : seules les valeurs canoniques "0"
+# (statique, défaut sûr si absente) et "1" (dynamique) sont admises. Toute
+# autre valeur ("true", "false", "yes", chaîne vide, inconnue) est REFUSÉE
+# au démarrage plutôt que silencieusement interprétée — le parsing booléen
+# de la Gateway acceptait des représentations que ce sas traitait comme
+# statique. Le `:-` est volontairement absent : une variable présente mais
+# vide doit être rejetée, pas convertie en défaut.
+# --- EGRESS_DYNAMIC canonical guard BEGIN ---
+_EGRESS_DYNAMIC="${EGRESS_DYNAMIC-0}"
+case "${_EGRESS_DYNAMIC}" in
+    0|1) ;;
+    *)
+        echo "[egress-gateway] REFUS fail-closed : EGRESS_DYNAMIC invalide (${EGRESS_DYNAMIC-<absente>}) — valeurs canoniques admises : '0' (statique) ou '1' (dynamique), absente = '0'." >&2
+        exit 1
+        ;;
+esac
+# --- EGRESS_DYNAMIC canonical guard END ---
+
 mkdir -p /var/log/egress /etc/nginx/generated
 
 # --- 1. Génération des maps nginx depuis la politique -----------------------
@@ -26,6 +67,11 @@ mkdir -p /var/log/egress /etc/nginx/generated
 # tout le stack, pas encore une par engagement — génération dynamique = B5).
 : > /etc/nginx/generated/allowed_hosts.map
 : > /etc/nginx/generated/allowed_tls_upstreams.map
+# Mode dynamique (DEC-010) : AUCUNE allowlist statique au démarrage — les
+# maps restent vides (deny) jusqu'à l'activation, par le watcher, d'une
+# politique signée de l'engagement détenteur du verrou. Charger ici les
+# fichiers statiques ouvrirait une fenêtre permissive avant activation.
+if [ "${_EGRESS_DYNAMIC}" != "1" ]; then
 IFS=':' read -ra _policy_files <<< "$EGRESS_POLICY_FILE"
 for _policy_file in "${_policy_files[@]}"; do
     while IFS= read -r host; do
@@ -36,6 +82,7 @@ for _policy_file in "${_policy_files[@]}"; do
         echo "${host} ${host}:443;" >> /etc/nginx/generated/allowed_tls_upstreams.map
     done < "$_policy_file"
 done
+fi
 
 echo "[egress-gateway] politique chargée depuis ${EGRESS_POLICY_FILE} :"
 sed 's/^/[egress-gateway]   allow /' /etc/nginx/generated/allowed_hosts.map
@@ -54,8 +101,37 @@ nginx -t -c /etc/egress/nginx.conf
 # NFLOG, ce qui empêche de les faire tourner sous un UID non privilégié sans
 # capabilities ambiantes. La frontière de sécurité est la capability Linux,
 # pas l'UID : aucune autre capability que NET_ADMIN/NET_RAW n'est présente.
-dnsmasq -C /etc/egress/dnsmasq.conf &
+# Mode dynamique (B5.2.1.8) : conf sans serveur par défaut + fragment du
+# watcher ; dnsmasq est supervisé en boucle pour relire le fragment à
+# chaque activation (le watcher tue le pid dnsmasq, la boucle redémarre).
+DNSMASQ_CONF=/etc/egress/dnsmasq.conf
+if [ "${_EGRESS_DYNAMIC}" = "1" ]; then
+    DNSMASQ_CONF=/etc/egress/dnsmasq-dynamic.conf
+fi
+mkdir -p /etc/dnsmasq.d
+(
+    while true; do
+        _dnsmasq_rc=0
+        dnsmasq -C "$DNSMASQ_CONF" || _dnsmasq_rc=$?
+        if [ "$_dnsmasq_rc" -ne 0 ]; then
+            echo "[egress-gateway] dnsmasq arrêté (code $_dnsmasq_rc), redémarrage." >&2
+        fi
+        sleep 0.2
+    done
+) &
 DNSMASQ_PID=$!
+
+# Watcher Egress (B5.2.1.4/.8) : lecture seule sur le volume dynamique,
+# écriture des maps dans /etc/nginx/generated (consommées par nginx).
+WATCHER_PID=""
+if [ "${EGRESS_WATCHER_ENABLED:-0}" = "1" ]; then
+    python3 -m app.security.egress_watcher \
+        --policy-dir /etc/egress/dynamic \
+        --state-dir /etc/nginx/generated \
+        --public-key "${EGRESS_POLICY_PUBLIC_KEY_PATH:-/etc/egress/keys/egress-policy.pub}" &
+    WATCHER_PID=$!
+    echo "[egress-gateway] watcher Egress démarré (pid $WATCHER_PID)"
+fi
 
 nginx -c /etc/egress/nginx.conf -g "daemon off;" &
 NGINX_PID=$!
@@ -67,9 +143,14 @@ ULOGD_PID=$!
 tail -F /var/log/egress/deny.log /var/log/egress/http-deny.log /var/log/egress/tls-egress.log 2>/dev/null &
 TAIL_PID=$!
 
-trap 'kill -TERM $DNSMASQ_PID $NGINX_PID $ULOGD_PID $TAIL_PID 2>/dev/null || true' TERM INT
+trap 'kill -TERM $DNSMASQ_PID $NGINX_PID $ULOGD_PID $TAIL_PID $WATCHER_PID 2>/dev/null || true' TERM INT
 
-wait -n $DNSMASQ_PID $NGINX_PID $ULOGD_PID
+_CRITICAL="$DNSMASQ_PID $NGINX_PID $ULOGD_PID"
+if [ -n "$WATCHER_PID" ]; then
+    _CRITICAL="$_CRITICAL $WATCHER_PID"
+fi
+# shellcheck disable=SC2086
+wait -n $_CRITICAL
 echo "[egress-gateway] un service critique s'est arrêté, extinction." >&2
-kill -TERM $DNSMASQ_PID $NGINX_PID $ULOGD_PID $TAIL_PID 2>/dev/null || true
+kill -TERM $DNSMASQ_PID $NGINX_PID $ULOGD_PID $TAIL_PID $WATCHER_PID 2>/dev/null || true
 wait

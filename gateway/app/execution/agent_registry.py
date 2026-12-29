@@ -155,13 +155,52 @@ NATIVE_AGENT_SEEDS: tuple[AgentSeed, ...] = (
             "recon.m08_entry_points",
             "recon.m09_dorking",
         ],
-        tools_mcp=[],
+        # Outils des modules M1/M2 (voir RECON_MODULE_SEEDS) : sans cette
+        # liste, AgentTaskGate refuse tout module RECON (« outil MCP non
+        # autorisé ») — alignement B5.2.1.9 pour la chaîne PhaseRunner.
+        tools_mcp=[
+            "whois",
+            "rdap",
+            "amass-intel",
+            "crt.sh",
+            "censys",
+            "github-subdomains",
+            "gitdorker",
+            "githound",
+            "subfinder",
+            "amass",
+            "assetfinder",
+            "findomain",
+            "chaos",
+            "subdominator",
+            "puredns",
+            "dnsx",
+            "alterx",
+        ],
         permissions={
             "scope": "read",
             "egress": "allowlist_osint",
             "db": "read_engagement",
             "fs": "none",
-            "tools_mcp": [],
+            "tools_mcp": [
+                "whois",
+                "rdap",
+                "amass-intel",
+                "crt.sh",
+                "censys",
+                "github-subdomains",
+                "gitdorker",
+                "githound",
+                "subfinder",
+                "amass",
+                "assetfinder",
+                "findomain",
+                "chaos",
+                "subdominator",
+                "puredns",
+                "dnsx",
+                "alterx",
+            ],
             "llm_budget_usd": 5.0,
         },
         depends_on=[],
@@ -899,25 +938,13 @@ class AgentRegistryService:
                     changed = True
 
             if changed:
-                existing.updated_at = datetime.now(UTC)
-                # Créer entrée version immuable
-                spec = self._row_to_spec(existing)
-                version_row = AgentVersion(
-                    agent_id=seed.id,
-                    version=seed.version,
-                    prompt_system=existing.prompt_system,
-                    modules=list(existing.modules),
-                    tools_mcp=list(existing.tools_mcp),
-                    permissions=dict(existing.permissions),
-                    depends_on=list(existing.depends_on),
-                    provenance="native",
-                    llm_config=dict(existing.llm_config),
-                    config_schema=dict(existing.config_schema),
-                    content_hash=spec.content_hash,
-                    created_by=created_by,
-                )
-                self._session.add(version_row)
-                updated += 1
+                # agent_versions est append-only (DEC-004, contrainte unique
+                # agent_id+version) : une entrée de version existe déjà pour
+                # toute ligne d'AgentRegistry native. On préserve la ligne
+                # native (contrat natif protégé) et le seed est marqué
+                # inchangé — la divergence éventuelle seed/registre reste
+                # visible, jamais masquée ni écrasée.
+                unchanged += 1
             else:
                 unchanged += 1
 

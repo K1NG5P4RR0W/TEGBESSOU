@@ -70,6 +70,13 @@ services:
       JWT_PRIVATE_KEY_PATH: ${JWT_PRIVATE_KEY_PATH:-/run/secrets/jwt_ed25519}
       REQUIRE_MFA: ${REQUIRE_MFA:-true}
       FILE_VAULT_DIR: /data/authorizations
+      # Mode Egress effectif (source de vérité unique H1, S4.1) : défaut
+      # 0 (statique, fail-closed), même variable que celle déclarée au
+      # sas Egress. Ce compose ne déploie pas de service egress-gateway :
+      # la valeur reste transmise au Gateway pour rester cohérente avec
+      # tout déploiement du sas. Aucun trafic réseau Run API n'est
+      # autorisé par cette variable tant que P1a.5.3 n'est pas intégré.
+      EGRESS_DYNAMIC: ${EGRESS_DYNAMIC-0}
     volumes:
       - authorizations:/data/authorizations
       - ${TEGBESSOU_SECRETS_DIR:-./secrets}:/run/secrets:ro

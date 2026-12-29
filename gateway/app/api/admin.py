@@ -83,6 +83,9 @@ async def get_audit_log(
                 prev_hash=row.prev_hash,
                 entry_hash=row.entry_hash,
             )
+            for row in page.entries
+        ],
+    )
 
 
 # --- Agent Registry Admin Endpoints (P1b.8) ---
@@ -565,7 +568,4 @@ async def seed_native_agents(
         inserted=summary.inserted,
         updated=summary.updated,
         unchanged=summary.unchanged,
-    )
-            for row in page.entries
-        ],
     )

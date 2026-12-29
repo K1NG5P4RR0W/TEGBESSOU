@@ -272,6 +272,86 @@ worker : `docker compose up -d worker-netinit`. Si l'egress est en cause :
 doit rester bloquée ; ne modifiez pas les allowlists pour « faire passer » un
 job hors scénario autorisé.
 
+### DNS filtré, panne de dnsmasq ou de l'amont
+
+Le worker résout uniquement via `egress-gateway` (`dnsmasq` local, port 53).
+dnsmasq n'a **aucun** serveur par défaut (`no-resolv`, `no-negcache`) ; il
+n'interroge l'unique amont `EGRESS_DNS_UPSTREAM` que pour les noms de la
+politique active A∪B (fragment `/etc/dnsmasq.d/egress.conf`), et refuse le
+reste (`REFUSED`). En v1, l'amont est un **littéral** IPv4/IPv6 avec port
+optionnel `#port` (défaut documenté `9.9.9.9`, jamais de hostname ni de
+second résolveur). Une variable **vide** est refusée (seule l'absence de la
+variable utilise le défaut). Ne modifiez jamais `EGRESS_DNS_UPSTREAM` pour
+« débloquer » un nom : corrigez la politique signée ou l'exploitation, le
+fail-closed doit rester actif.
+
+Contrôles de santé DNS en développement :
+
+```bash
+# Fragment courant et état actif (sans server= = deny)
+docker compose exec egress-gateway cat /etc/dnsmasq.d/egress.conf
+docker compose exec egress-gateway cat /etc/nginx/generated/active.json
+
+# Processus dnsmasq et journal
+docker compose exec egress-gateway pgrep -a -x dnsmasq
+docker compose exec egress-gateway tail -n 80 /var/log/egress/dnsmasq.log
+
+# Résolution depuis le worker : un nom hors politique doit être REFUSED
+docker compose exec worker python3 - <<'PY'
+import socket, struct
+def q(name):
+    p = struct.pack("!HHHHHH", 1, 0x0100, 1, 0, 0, 0)
+    for label in name.split("."):
+        p += bytes([len(label)]) + label.encode()
+    p += b"\x00" + struct.pack("!HH", 1, 1)
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(5)
+    s.sendto(p, ("10.90.0.2", 53)); data, _ = s.recvfrom(4096); s.close()
+    print(name, "rcode=", struct.unpack("!H", data[2:4])[0] & 0xF)
+q("blocked.example.org")  # doit afficher rcode= 5 (REFUSED)
+PY
+
+# Configuration d'amont : refus immédiat au démarrage si invalide (code 2)
+docker compose exec -T -e EGRESS_DNS_UPSTREAM=resolver.example.com \
+  egress-gateway python3 -m app.security.egress_watcher \
+  --policy-dir /etc/egress/dynamic --state-dir /tmp/dns-check \
+  --public-key /etc/egress/keys/egress-policy.pub; echo "rc=$?"
+```
+
+Conduite en incident :
+
+- **Amont DNS injoignable** : les réponses déjà en cache positif restent
+  servies jusqu'à leur TTL ; tout nouveau nom échoue fail-closed (timeout ou
+  `SERVFAIL`, jamais de réponse positive inventée). Vérifier la joignabilité
+  de l'adresse `EGRESS_DNS_UPSTREAM` depuis le sas, corriger le réseau/amont
+  puis rejouer une requête : la reprise se fait sans redémarrage de dnsmasq
+  (le fragment est inchangé). Ne basculez pas improvisément sur un autre
+  résolveur : un changement d'amont est une décision d'exploitation (D4 v1).
+- **dnsmasq arrêté/crashé** : la boucle de supervision de `entrypoint.sh` le
+  relance sous 0,2 s avec le fragment courant ; `pgrep -a -x dnsmasq` montre
+  un nouveau PID sans que nginx ni le conteneur n'aient redémarré. Si le
+  conteneur redémarre en boucle, lire `docker compose logs egress-gateway`
+  (erreur de conf, binaire absent, permissions) ; ne contournez pas en
+  supprimant le filtrage.
+- **Activation refusée pour amont invalide** : l'erreur `amont DNS invalide`
+  est journalisée et le fragment deny précédent est conservé (fail-closed).
+  Corriger `EGRESS_DNS_UPSTREAM` (littéral IPv4/IPv6, port optionnel
+  `#port`), recréer le sas avec
+  `EGRESS_DYNAMIC=1 EGRESS_WATCHER_ENABLED=1` puis vérifier le fragment et le
+  journal avant de republier.
+- **Révocation pendant panne** : le chemin deny n'écrit aucun `server=` et
+  n'est pas bloqué par un amont invalide ; il doit toujours pouvoir
+  remplacer le fragment par le deny et redémarrer dnsmasq (PID changé, cache
+  vidé). En cas de PIDfile obsolète, le repli `pgrep` retrouve le processus
+  réel ; une erreur réelle d'arrêt est journalisée et le watcher réessaie.
+- **Après incident** : vérifier `active.json`, absence de `server=` en deny,
+  `target.test` refusé hors politique et aucun élargissement A∪B. Réserves
+  hors périmètre : R1 (CNAME complet amont vers cible publique hors
+  politique), R5 (`EGRESS_DNS_REBIND_OK` alias de test → B5.2.5.3), preuve
+  réseau complète Worker→Egress pour réponses privées.
+
+Procédures détaillées et commandes de reproduction : `egress-gateway/README.md`
+section « Résilience dnsmasq et amont DNS (B5.2.3.4) ».
+
 ### Jobs `subfinder`/`httpx` et allowlist
 
 En développement, `egress-gateway` charge
@@ -294,5 +374,8 @@ implémentée.
 | `409` à la création d'autorisation | Une autorisation existe déjà pour cet engagement ; ne pas en créer une seconde |
 | `409` à l'activation | L'engagement n'est pas `draft` ou une opération incompatible est en cours |
 | Assets absents après un job `done` | Vérifier les logs worker/sas, la route par défaut et l'allowlist ; le poll doit être appelé après la fin du job |
+| Résolutions DNS en `REFUSED` | Vérifier l'état actif et le fragment dnsmasq (`server=` absent = deny), la politique signée et le journal dnsmasq ; ne pas élargir `EGRESS_DNS_REBIND_OK` ni modifier l'amont |
+| Noms autorisés en timeout/`SERVFAIL` | Panne de l'amont `EGRESS_DNS_UPSTREAM` ou dnsmasq arrêté : vérifier `pgrep -a -x dnsmasq`, logs dnsmasq/entrypoint et joignabilité de l'amont ; le cache positif reste borné au TTL |
+| Activation refusée : `amont DNS invalide` | `EGRESS_DNS_UPSTREAM` vide/hostname/injection : utiliser un littéral IPv4/IPv6 (`#port` optionnel), recréer le sas avec `EGRESS_DYNAMIC=1 EGRESS_WATCHER_ENABLED=1` ; le deny précédent est conservé |
 | `GET /admin/audit` renvoie `403` | Le compte n'a pas le rôle `admin` |
 | Base corrompue ou perdue | Restaurer dump + volume `authorizations` + clé maître, puis vérifier l'audit avant reprise |

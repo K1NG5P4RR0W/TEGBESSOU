@@ -38,6 +38,32 @@ class AgentPermissionSchema(BaseModel):
     tools_mcp: list[str] = Field(default_factory=list, description="Outils MCP autorisés")
     llm_budget_usd: float = Field(default=0.0, ge=0, description="Budget LLM maximal en USD")
 
+    # Modèle DEC-008 explicite (optionnel ; prioritaire sur les raccourcis ci-dessus)
+    scope_read: bool | None = Field(default=None, description="Lecture du scope autorisée")
+    scope_write: bool | None = Field(
+        default=None, description="Écriture du scope (natifs seulement)"
+    )
+    egress_targets: list[str] | None = Field(default=None, description="Cibles egress déclarées")
+    egress_osint_sources: list[str] | None = Field(
+        default=None, description="Sources OSINT approuvées"
+    )
+    egress_deny_by_default: bool | None = Field(
+        default=None, description="Egress deny-by-default (toujours vrai effectivement)"
+    )
+    db_read_engagement: bool | None = None
+    db_write_engagement: bool | None = None
+    db_read_knowledge: bool | None = None
+    db_write_knowledge: bool | None = None
+    fs_read_vault: bool | None = None
+    fs_write_vault: bool | None = None
+    allowed_tools: list[str] | None = Field(default=None, description="Outils autorisés")
+    llm_provider_allowlist: list[str] | None = Field(
+        default=None, description="Providers LLM autorisés"
+    )
+    llm_gateway_allowlist: list[str] | None = Field(
+        default=None, description="Gateways LLM autorisés"
+    )
+
 
 class AgentLLMConfigSchema(BaseModel):
     """Configuration LLM pour un agent.
@@ -55,6 +81,44 @@ class AgentLLMConfigSchema(BaseModel):
     temperature: float = Field(default=0.2, ge=0.0, le=2.0)
     budget_cap_usd: float | None = Field(default=None, ge=0, description="Plafond budgétaire USD")
     fallback_provider: str | None = Field(default=None, description="Fournisseur de secours")
+
+    # Champs étendus DEC-006 (optionnels, compatibles P1b.9 ; consommés par P1b.11)
+    gateway: str | None = Field(
+        default=None, description="Adaptateur/gateway d'endpoint (défaut: API directe du provider)"
+    )
+    specialization: str | None = Field(default=None, description="Spécialisation de l'agent")
+    specialized_provider: str | None = Field(default=None, description="Provider mode specialized")
+    specialized_model: str | None = Field(default=None, description="Modèle mode specialized")
+    specialized_gateway: str | None = Field(
+        default=None, description="Gateway/endpoint mode specialized"
+    )
+    auto_criteria: dict[str, Any] | list[dict[str, Any]] | None = Field(
+        default=None, description="Critères de sélection dynamique (mode auto)"
+    )
+    fallbacks: list[dict[str, str]] | None = Field(
+        default=None, description="Chaîne de fallback ordonnée gateway/provider/model"
+    )
+    budget: dict[str, float] | None = Field(
+        default=None, description="Budgets isolés par agent (USD)"
+    )
+    generation: dict[str, Any] | None = Field(
+        default=None, description="Paramètres de génération"
+    )
+    allowed_providers: list[str] | None = Field(
+        default=None, description="Fournisseurs autorisés (restriction)"
+    )
+    denied_providers: list[str] | None = Field(
+        default=None, description="Fournisseurs interdits"
+    )
+    allowed_gateways: list[str] | None = Field(
+        default=None, description="Gateways/endpoints autorisés (restriction)"
+    )
+    denied_gateways: list[str] | None = Field(
+        default=None, description="Gateways/endpoints interdits"
+    )
+    llm_steps: dict[str, Any] | list[dict[str, Any]] | None = Field(
+        default=None, description="Critères par étape LLM (routage dynamique)"
+    )
 
 
 class AgentConfigSchemaSchema(BaseModel):
@@ -118,7 +182,7 @@ class AgentSpecYAML(BaseModel):
             "prompt_system": self.prompt_system,
             "modules": self.modules,
             "tools_mcp": self.tools_mcp,
-            "permissions": self.permissions.model_dump(),
+            "permissions": self.permissions.model_dump(exclude_none=True),
             "depends_on": self.depends_on,
             "llm_config": self.llm_config.model_dump(exclude_none=True),
             "config_schema": self.config_schema.model_dump(),

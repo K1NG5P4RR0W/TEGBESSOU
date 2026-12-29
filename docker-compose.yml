@@ -79,6 +79,20 @@ services:
       TEGBESSOU_MASTER_KEY: ${TEGBESSOU_MASTER_KEY:-}
       JWT_PRIVATE_KEY_PATH: ${JWT_PRIVATE_KEY_PATH:-}
       REQUIRE_MFA: ${REQUIRE_MFA:-false}
+      # Clé privée Ed25519 des politiques Egress (DEC-010) : Gateway seule.
+      # Provisionnée par l'opérateur dans egress-gateway/keys/ (gitignored) ;
+      # absente => génération refusée (fail-closed), jamais de clé éphémère.
+      EGRESS_POLICY_PRIVATE_KEY_PATH: ${EGRESS_POLICY_PRIVATE_KEY_PATH:-/run/egress-keys/egress-policy.key}
+      # Mode Egress effectif (source de vérité unique H1, S4.1) : même
+      # variable que celle du sas egress-gateway ci-dessous — le Gateway
+      # ne peut plus croire être statique pendant que le sas est dynamique.
+      # Défaut 0 (statique, fail-closed). Forme `${EGRESS_DYNAMIC-0}` sans
+      # `:` (S5/R3) : absente = 0, présente vide/invalide = transmise telle
+      # quelle et rejetée par les deux composants (seuls "0"/"1" admis).
+      # Note : transmettre "1" ici
+      # n'autorise aucun trafic réseau via la Run API tant que le cycle
+      # complet Egress (P1a.5.3) n'est pas intégré (garde S4.1 §4).
+      EGRESS_DYNAMIC: ${EGRESS_DYNAMIC-0}
     depends_on:
       postgres:
         condition: service_healthy
@@ -89,6 +103,15 @@ services:
     mem_limit: 512m
     volumes:
       - authorizations:/data/authorizations
+      # Clés Egress : la Gateway ne reçoit que le répertoire, et n'y lit que
+      # la clé privée (le sas ne reçoit que la publique, cf. ci-dessous).
+      - ./egress-gateway/keys:/run/egress-keys:ro
+      # Liste curée des sources OSINT approuvées (allowlist B) lue par le
+      # générateur de politiques — lecture seule, jamais écrite par la Gateway.
+      - ./egress-gateway/policy:/etc/egress/policy:ro
+      # Volume partagé des politiques Egress (DEC-010) : Gateway seule
+      # écrivaine ; monté en lecture seule côté egress-gateway ci-dessous.
+      - ./egress-gateway/dynamic:/etc/egress/dynamic
     networks:
       - db_net
       - queue_net
@@ -121,10 +144,20 @@ services:
     # (démarré après lui, cf. depends_on) ait tourné — tout job réseau
     # échouait alors en silence (stdout vide, exit 0). Voir
     # egress-gateway/README.md § Piège worker-netinit.
+    #
+    # B5.2.5.1 : `python3 -m app.worker` (ResilientWorker) remplace
+    # `arq app.worker.WorkerSettings` — le worker survit aux pertes Redis
+    # (finalisation bornée, reprise automatique) au lieu de se terminer et
+    # d'exiger un redémarrage manuel (réserve B5.2.1.9 §7 n°2). La politique
+    # `restart` reste "no" : le processus ne meurt plus sur perte Redis ;
+    # un redémarrage automatique masquerait toute autre cause de crash.
     command:
       - sh
       - -c
-      - "python3 /app/scripts/wait_for_egress_route.py && exec arq app.worker.WorkerSettings"
+      # Interpréteur venv explicite (B5.2.5.2, preuve runtime) : le PATH du
+      # stage worker met /usr/local/bin avant le venv (binaire Go httpx) —
+      # `python3` nu ne voit pas `arq` (voir gateway/Dockerfile).
+      - "/app/.venv/bin/python3 /app/scripts/wait_for_egress_route.py && exec /app/.venv/bin/python3 -m app.worker"
     environment:
       REDIS_URL: redis://redis:6379/0
       # REQUIS (vérifié à l'exécution), pas seulement défensif : subfinder
@@ -218,9 +251,28 @@ services:
   # destination (voir egress-gateway/README.md).
   # Aucun accès DB/secret : pas de variable POSTGRES_*/TEGBESSOU_MASTER_KEY.
   egress-gateway:
-    build: ./egress-gateway
+    # Contexte = racine du dépôt : le watcher est copié depuis sa source
+    # unique gateway/app/security/ (B5.2.1.9, plus de copie watcher_app/).
+    build:
+      context: .
+      dockerfile: egress-gateway/Dockerfile
     environment:
       WORKER_NET_SUBNET: 10.90.0.0/24
+      # Mode dynamique DEC-010 (opt-in explicite + clé publique provisionnée
+      # dans egress-gateway/keys/) : maps vides au démarrage, activation
+      # uniquement par le watcher sur politique signée + verrou détenu.
+      EGRESS_DYNAMIC: ${EGRESS_DYNAMIC-0}
+      EGRESS_WATCHER_ENABLED: ${EGRESS_WATCHER_ENABLED:-0}
+      EGRESS_POLICY_PUBLIC_KEY_PATH: /etc/egress/keys/egress-policy.pub
+      # Amont DNS par domaine du fragment watcher ; défaut public. Les
+      # tests runtime locaux le pointent sur le résolveur Docker (127.0.0.11).
+      EGRESS_DNS_UPSTREAM: ${EGRESS_DNS_UPSTREAM:-9.9.9.9}
+      # Classification d'environnement du sas (garde B5.2.5.3, fail-closed) :
+      # défaut production — EGRESS_DNS_REBIND_OK non vide y est refusé au
+      # démarrage. Seul un harnais de test explicite pose "test".
+      EGRESS_ENVIRONMENT: ${EGRESS_ENVIRONMENT:-production}
+      # Exemptions rebind explicites (tests locaux uniquement, vide en prod).
+      EGRESS_DNS_REBIND_OK: ${EGRESS_DNS_REBIND_OK:-}
       # Allowlist B (E3b, sources OSINT passives de subfinder, sans clé API) +
       # allowlist A (E3 final, cible in-scope de TEST pour httpx) chargées
       # ENSEMBLE — liste de fichiers séparés par ':', voir entrypoint.sh.
@@ -229,6 +281,10 @@ services:
       EGRESS_POLICY_FILE: /etc/egress/policy/allowlist-osint.conf:/etc/egress/policy/allowlist-target-test.conf
     volumes:
       - ./egress-gateway/policy:/etc/egress/policy:ro
+      # Clé publique seule côté sas (la privée reste confinée à la Gateway).
+      - ./egress-gateway/keys:/etc/egress/keys:ro
+      # Politiques dynamiques publiées par Gateway : lecture seule stricte.
+      - ./egress-gateway/dynamic:/etc/egress/dynamic:ro
     networks:
       worker_net:
         ipv4_address: 10.90.0.2
@@ -249,6 +305,34 @@ services:
       timeout: 5s
       retries: 5
       start_period: 10s
+
+  # Cible HTTP/HTTPS locale contrôlée des tests runtime Egress (B5.2.1.9).
+  # Profil "egress-test" uniquement : jamais démarrée par défaut, aucun
+  # port publié sur l'hôte — joignable uniquement depuis egress_net via
+  # ses alias (résolution par le résolveur Docker du sas en test).
+  egress-test-target:
+    # Image Gateway (python + cryptography déjà présents pour le certificat
+    # auto-signé de test) ; aucun code applicatif TEGBESSOU n'y tourne.
+    build:
+      context: ./gateway
+      target: gateway
+    profiles: ["egress-test"]
+    user: root
+    command: ["python3", "/e2e_target_server.py"]
+    volumes:
+      - ./gateway/tests/e2e_target_server.py:/e2e_target_server.py:ro
+    networks:
+      egress_net:
+        aliases:
+          - target.test
+          - other.test
+    mem_limit: 256m
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
 
   api_pentest:
     build: ./api_pentest

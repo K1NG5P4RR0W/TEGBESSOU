@@ -7,23 +7,29 @@ autorisation (§14).
 
 import datetime as dt
 import hashlib
+import logging
 import uuid
 from typing import Literal
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import CurrentUser, get_current_user, get_session, require_role
 from app.core import filevault
 from app.core.config import settings
-from app.models.tables import Authorization, Engagement, ScopeEntry
+from app.models.tables import Authorization, Engagement, LLMUsage, ScopeEntry
 from app.security.audit import append_audit
 from app.security.scope import ScopeViolationError, enforce_scope
-from app.services.engagement_schema import drop_engagement_schema, provision_engagement_schema
+from app.services.engagement_schema import (
+    drop_engagement_schema,
+    provision_engagement_schema,
+    validate_schema_name,
+)
 
 router = APIRouter(prefix="/engagements", tags=["engagements"])
+logger = logging.getLogger(__name__)
 
 Mode = Literal["pentest", "bug_bounty", "ctf", "audit_code"]
 ScopeKind = Literal["domain", "ip", "cidr", "contract"]
@@ -391,26 +397,142 @@ async def close_engagement(
     )
 
 
+# Références coffre collectées dans le schéma par engagement avant sa
+# suppression (les writers actuels ne remplissent que `tasks.output_ref` ;
+# `evidences`/`replay_scenarios` sont collectés par défense, seuls les
+# formats de référence du coffre sont retenus — voir _collect_vault_refs).
+_SCHEMA_VAULT_REFS = (
+    ("tasks", "output_ref"),
+    ("evidences", "content_ref"),
+    ("replay_scenarios", "yaml_ref"),
+)
+
+
+async def _collect_vault_refs(session: AsyncSession, eng: Engagement) -> list[str]:
+    """Références coffre de CET engagement, dédupliquées et validées.
+
+    Sources : l'autorisation publique (`storage_ref`, `rules_text_ref`) et,
+    si le schéma par engagement existe encore, les tables du schéma.
+    Seules les valeurs au format exact du coffre (`filevault.is_valid_ref`)
+    sont retenues : aucun chemin arbitraire n'est jamais construit à partir
+    d'une référence.
+    """
+    refs: set[str] = set()
+    auth = await session.scalar(
+        select(Authorization).where(Authorization.engagement_id == eng.id)
+    )
+    if auth is not None:
+        refs.update(r for r in (auth.storage_ref, auth.rules_text_ref) if r)
+    schema_exists = await session.scalar(
+        text("SELECT 1 FROM information_schema.schemata WHERE schema_name = :s").bindparams(
+            s=eng.schema_name
+        )
+    )
+    if schema_exists is not None:
+        s = validate_schema_name(eng.schema_name)
+        for table, column in _SCHEMA_VAULT_REFS:
+            rows = (
+                await session.scalars(
+                    # s est validé (eng_<hex32>) ; table/colonne viennent de la constante ci-dessus.
+                    text(f'SELECT "{column}" FROM "{s}"."{table}" WHERE "{column}" IS NOT NULL')  # noqa: S608
+                )
+            ).all()
+            refs.update(r for r in rows if r)
+    return sorted(r for r in refs if filevault.is_valid_ref(r))
+
+
 @router.post("/{engagement_id}/purge")
 async def purge_engagement(
     engagement_id: uuid.UUID,
     actor: CurrentUser = Depends(require_role("admin")),
     session: AsyncSession = Depends(get_session),
-) -> dict[str, str]:
+) -> dict[str, object]:
     """Suppression définitive des données de l'engagement (fin de mission).
 
     Réservé admin ; l'engagement doit être clos au préalable.
+
+    Règle R7 (décision responsable 2026-12-19, `DECISIONS.md`) : l'audit
+    est **conservé intégralement** (append-only, chaîne d'intégrité §13.4
+    protégée par trigger) ; seules les données métier sont purgées —
+    schéma par engagement, lignes publiques liées (autorisation, scope,
+    configurations, modules), usage LLM, et fichiers du coffre associés
+    (document d'autorisation et résultats de tâches).
+
+    Ordre transactionnel : collecte des références coffre, suppressions
+    SQL + événement d'audit `engagement.purge`, commit, puis suppression
+    physique des fichiers. Si la phase fichier échoue après le commit,
+    le résultat explicite est `purge_partielle` avec les références
+    restantes (elles sont aussi consignées dans un événement d'audit
+    `engagement.purge_residue`) — jamais un succès trompeur.
     """
     eng = await _get_engagement(session, engagement_id)
     if eng.status != "closed":
         raise HTTPException(status_code=409, detail="l'engagement doit être clos avant purge")
-    await drop_engagement_schema(session, eng.schema_name)
+
+    eng_id = eng.id
+    schema_name = eng.schema_name
+    actor_id = actor.id
+
+    # 1. Collecte (dédupliquée, validée) avant toute suppression.
+    vault_refs = await _collect_vault_refs(session, eng)
+
+    # 2. Suppressions SQL, dans la transaction.
+    await drop_engagement_schema(session, schema_name)
+    await session.execute(delete(LLMUsage).where(LLMUsage.engagement_id == eng_id))
+    # Les tables publiques enfants portent ON DELETE CASCADE vers
+    # engagements.id : cette seule ligne purge autorisation, scope,
+    # configurations, modules… `audit_log` n'a pas de FK et ses triggers
+    # interdisent toute mutation : il est préservé (R7).
+    await session.delete(eng)
+    await session.flush()
     await append_audit(
         session,
-        action="schema.drop",
-        actor_id=actor.id,
-        engagement_id=engagement_id,
-        target=eng.schema_name,
+        action="engagement.purge",
+        actor_id=actor_id,
+        engagement_id=eng_id,
+        target=schema_name,
+        params={
+            "schema": schema_name,
+            "vault_ref_count": len(vault_refs),
+            "vault_refs": vault_refs,
+        },
     )
     await session.commit()
-    return {"status": "purged", "schema": eng.schema_name}
+
+    # 3. Suppression physique des fichiers, après le commit uniquement.
+    deleted = 0
+    remaining: list[str] = []
+    for ref in vault_refs:
+        try:
+            if filevault.delete(ref):
+                deleted += 1
+        except (filevault.FileRefError, OSError):
+            logger.exception("purge: suppression coffre en échec pour ref=%s", ref)
+            remaining.append(ref)
+
+    if remaining:
+        try:
+            await append_audit(
+                session,
+                action="engagement.purge_residue",
+                actor_id=actor_id,
+                engagement_id=eng_id,
+                target=schema_name,
+                params={"schema": schema_name, "vault_refs_remaining": remaining},
+            )
+            await session.commit()
+        except Exception:
+            logger.exception("purge: audit des résidus coffre en échec")
+            await session.rollback()
+        return {
+            "status": "purge_partielle",
+            "schema": schema_name,
+            "vault_files_deleted": deleted,
+            "vault_refs_remaining": remaining,
+        }
+    return {
+        "status": "purged",
+        "schema": schema_name,
+        "vault_files_deleted": deleted,
+        "vault_refs_remaining": [],
+    }

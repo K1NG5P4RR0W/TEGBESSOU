@@ -33,7 +33,15 @@ def _keys() -> tuple[Ed25519PrivateKey, Ed25519PublicKey]:
     return priv, pub
 
 
-def _create(sub: uuid.UUID, role: str, token_type: str, ttl: int) -> str:
+def _create(
+    sub: uuid.UUID,
+    role: str,
+    token_type: str,
+    ttl: int,
+    *,
+    jti: uuid.UUID | None = None,
+    session_id: uuid.UUID | None = None,
+) -> str:
     now = dt.datetime.now(tz=dt.UTC)
     payload: dict[str, Any] = {
         "sub": str(sub),
@@ -41,8 +49,10 @@ def _create(sub: uuid.UUID, role: str, token_type: str, ttl: int) -> str:
         "type": token_type,
         "iat": now,
         "exp": now + dt.timedelta(seconds=ttl),
-        "jti": uuid.uuid4().hex,
+        "jti": (jti or uuid.uuid4()).hex,
     }
+    if session_id is not None:
+        payload["sid"] = str(session_id)
     priv, _ = _keys()
     return jwt.encode(payload, priv, algorithm="EdDSA")
 
@@ -51,13 +61,28 @@ def create_access(sub: uuid.UUID, role: str) -> str:
     return _create(sub, role, "access", settings.access_ttl_seconds)
 
 
-def create_refresh(sub: uuid.UUID, role: str) -> str:
-    return _create(sub, role, "refresh", settings.refresh_ttl_seconds)
+def create_refresh(
+    sub: uuid.UUID,
+    role: str,
+    *,
+    jti: uuid.UUID | None = None,
+    session_id: uuid.UUID | None = None,
+) -> str:
+    return _create(
+        sub,
+        role,
+        "refresh",
+        settings.refresh_ttl_seconds,
+        jti=jti,
+        session_id=session_id,
+    )
 
 
-def decode(token: str, expected_type: str) -> dict[str, Any]:
+def decode(token: str, expected_type: str, *, verify_exp: bool = True) -> dict[str, Any]:
     _, pub = _keys()
-    payload: dict[str, Any] = jwt.decode(token, pub, algorithms=["EdDSA"])
+    payload: dict[str, Any] = jwt.decode(
+        token, pub, algorithms=["EdDSA"], options={"verify_exp": verify_exp}
+    )
     if payload.get("type") != expected_type:
         raise jwt.InvalidTokenError("type de jeton inattendu")
     return payload
