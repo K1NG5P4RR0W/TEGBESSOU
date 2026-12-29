@@ -13,7 +13,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Installer uv
-        uses: astral-sh/setup-uv@v10.1.0
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.12"
       - name: Installer redis-server (intégrations réelles B5.2.5.1/B5.2.5.2)
         run: |
           sudo apt-get update -qq
@@ -40,8 +42,8 @@ jobs:
       run:
         working-directory: dashboard
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: "npm"
