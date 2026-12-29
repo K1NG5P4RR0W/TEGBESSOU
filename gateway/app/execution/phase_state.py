@@ -38,6 +38,7 @@ l'appelant — double annulation concurrente : exactement un gagnant, §6.6).
 from __future__ import annotations
 
 import uuid
+from collections.abc import Sequence
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
@@ -292,7 +293,7 @@ async def transition_phase_execution(
     *,
     run_id: uuid.UUID | str,
     target: PhaseExecutionStatus | str,
-    expected_from: PhaseExecutionStatus | str,
+    expected_from: PhaseExecutionStatus | str | Sequence[PhaseExecutionStatus | str],
 ) -> bool:
     """Transition CAS d'un run : validation §4.2 puis compare-and-swap PG.
 
@@ -300,13 +301,21 @@ async def transition_phase_execution(
     contre la table §4.2 — une transition interdite est une erreur de
     programmation (`PhaseTransitionError`), jamais un échec silencieux.
     L'application est ensuite un `UPDATE ... WHERE id = :run_id AND
-    status = :expected_from` : concurrent, un seul gagnant (§6.6) ; le
+    status IN (:expected_from...)` : concurrent, un seul gagnant (§6.6) ; le
     perdant voit `rowcount == 0` et reçoit `False`. Aucun commit ici :
     l'appelant contrôle la transaction.
+
+    `expected_from` accepte une valeur unique ou une séquence (même patron
+    que `services.agent_tasks._cas_task_status`) : chaque source déclarée
+    est validée contre la table avant l'UPDATE.
     """
-    expected = _phase_status(expected_from)
+    if isinstance(expected_from, (str, PhaseExecutionStatus)):
+        sources = (PhaseExecutionStatus(expected_from),)
+    else:
+        sources = tuple(PhaseExecutionStatus(s) for s in expected_from)
     tgt = _phase_status(target)
-    assert_phase_transition(expected, tgt)
+    for src in sources:
+        assert_phase_transition(src, tgt)
 
     # Import paresseux : évite tout couplage circulaire au chargement du
     # paquet (tables n'importe que sqlalchemy + base).
@@ -316,7 +325,7 @@ async def transition_phase_execution(
         update(PhaseExecution)
         .where(
             PhaseExecution.id == run_id,
-            PhaseExecution.status == expected.value,
+            PhaseExecution.status.in_([s.value for s in sources]),
         )
         .values(status=tgt.value)
     )
