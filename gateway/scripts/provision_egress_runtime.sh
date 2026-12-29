@@ -56,6 +56,16 @@ die() { printf '[provision-egress] ERREUR : %s\n' "$*" >&2; exit 1; }
 
 compose_exec() { docker compose exec -T "$@"; }
 
+# chmod sans escalade si déjà possible, sinon sudo -n (runner CI jetable),
+# sinon échec explicite. Nécessaire : après un chown vers appuser, l'hôte
+# n'est plus propriétaire du fichier et son chmod échoue (EPERM).
+fix_perms() {
+    local f="$1" mode="$2"
+    chmod "$mode" "$f" 2>/dev/null \
+        || sudo -n chmod "$mode" "$f" 2>/dev/null \
+        || die "chmod $mode $f impossible (ni propriétaire ni sudo -n)"
+}
+
 phase_keys() {
     mkdir -p "$KEYS_DIR"
     if [ -s "$KEY_FILE" ] && [ -s "$PUB_FILE" ]; then
@@ -87,16 +97,16 @@ phase_env() {
     cur_uid="$(stat -c '%u' "$KEY_FILE")"
     if [ "$cur_uid" != "$app_uid" ]; then
         log "propriétaire de la clé ($cur_uid) != appuser ($app_uid) — ajustage du propriétaire (chown)"
-        if chown "$app_uid:$app_gid" "$KEY_FILE" "$PUB_FILE" 2>/dev/null; then
-            :
-        elif sudo -n chown "$app_uid:$app_gid" "$KEY_FILE" "$PUB_FILE" 2>/dev/null; then
-            :
-        else
-            die "chown de la clé vers uid $app_uid impossible (ni propriétaire ni sudo) — ajuster manuellement : sudo chown $app_uid:$app_gid $KEY_FILE $PUB_FILE"
+        if ! chown "$app_uid:$app_gid" "$KEY_FILE" "$PUB_FILE" 2>/dev/null; then
+            sudo -n chown "$app_uid:$app_gid" "$KEY_FILE" "$PUB_FILE" 2>/dev/null \
+                || die "chown de la clé vers uid $app_uid impossible (ni propriétaire ni sudo -n) — ajuster manuellement : sudo chown $app_uid:$app_gid $KEY_FILE $PUB_FILE"
         fi
     fi
-    chmod 600 "$KEY_FILE"
-    chmod 644 "$PUB_FILE"
+    # Modes exacts (invariant M2 : privée 600, publique 644 — jamais élargie).
+    # fix_perms escalade en sudo -n si l'hôte a perdu la propriété (chown
+    # ci-dessus) — chmod nu échouerait alors (EPERM, constaté en CI run 1).
+    fix_perms "$KEY_FILE" 600
+    fix_perms "$PUB_FILE" 644
     compose_exec gateway test -r /run/egress-keys/egress-policy.key \
         || die "clé privée NON lisible par appuser dans le conteneur gateway — vérification échouée"
     log "clé privée lisible par appuser (600, uid $app_uid) — vérifiée DANS le conteneur"
