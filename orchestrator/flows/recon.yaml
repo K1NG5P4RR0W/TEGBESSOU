@@ -1,0 +1,60 @@
+# Workflow RECON — Phase de reconnaissance (P1b.2 / P1b.3)
+# Version déclarative, ordonnée, avec dépendances et checkpoints.
+
+version: "2026.08"
+
+metadata:
+  title: "Reconnaissance complète"
+  description: "OSINT passif → sous-domaines → infrastructure → hôtes vivants → techno → CVE local → JS mining → points d'entrée → dorking"
+  agent: "recon"
+  estimated_duration_minutes: 60
+
+phases:
+  - name: "recon"
+    modules:
+      - id: "recon.m01_osint"
+        checkpoint: true   # LLM step → checkpoint humain
+        args:
+          depth: "standard"
+        depends_on: []
+
+      - id: "recon.m02_subdomains"
+        args:
+          recursive: true
+        depends_on: ["recon.m01_osint"]
+
+      - id: "recon.m03_origin_ip"
+        args:
+          use_shodan: true
+        depends_on: ["recon.m02_subdomains"]
+
+      - id: "recon.m04_fingerprint"
+        args:
+          capture_screenshot: true
+        depends_on: ["recon.m03_origin_ip"]
+
+      - id: "recon.m05_technologies"
+        args:
+          use_wappalyzer: true
+        depends_on: ["recon.m04_fingerprint"]
+
+      - id: "recon.m06a_cve_local"
+        checkpoint: true   # Mapping CVE → checkpoint humain
+        depends_on: ["recon.m05_technologies"]
+
+      - id: "recon.m07_js_mining"
+        args:
+          use_katana: true
+        depends_on: ["recon.m04_fingerprint"]
+        checkpoint: true   # LLM step → checkpoint humain
+
+      - id: "recon.m08_entry_points"
+        args:
+          use_arjun: true
+        depends_on: ["recon.m07_js_mining"]
+
+      - id: "recon.m09_dorking"
+        args:
+          mode: "deterministic"
+        depends_on: ["recon.m08_entry_points"]
+        checkpoint: true   # OSINT ciblé → checkpoint humain

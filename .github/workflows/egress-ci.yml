@@ -1,0 +1,164 @@
+name: egress-ci
+
+# B5.2.5.2 — Automatisation CI des scénarios Egress (DEC-010/011/012).
+# Niveaux de preuve explicites (aucun ne vaut pour les autres, DEC-012 D6) :
+#   1. egress-unit-integration : unitaires (fakeredis/stubs) + intégration
+#      sur redis-server RÉEL (processus séparé lancé par les fixtures).
+#   2. egress-runtime-docker  : stack Docker COMPLÈTE (compose réel,
+#      sas egress-gateway, worker, redis, cible egress-test) via le harnais
+#      runtime_egress_b5219.py adapté à B5.2.5.1 (Worker survivant).
+# Un test de niveau inférieur n'est jamais présenté comme preuve supérieure.
+# Réserves conservées (non transformées en garanties) : R1 CNAME (b5231 S6),
+# R5 bogus-priv inerte — voir docs/journal/B5.2.3.8-*.md dans le dépôt produit.
+# EGRESS_DNS_REBIND_OK ci-dessous ne contient que les alias de test locaux
+# (target.test, other.test), comme le harnais hôte ; il ne préjuge en rien
+# de la garde de production B5.2.5.3 (hors périmètre).
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/egress-ci.yml"
+      - "gateway/**"
+      - "egress-gateway/**"
+      - "docker-compose.yml"
+  pull_request:
+    paths:
+      - ".github/workflows/egress-ci.yml"
+      - "gateway/**"
+      - "egress-gateway/**"
+      - "docker-compose.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: egress-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  egress-unit-integration:
+    name: egress unit+integration (redis réel)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Installer uv (même convention que ci.yml)
+        uses: astral-sh/setup-uv@v10.1.0
+      - name: Installer redis-server RÉEL (requis par les intégrations B5.2.5.1)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq redis-server
+          # Échec explicite si le binaire manque : jamais de skip silencieux
+          # présenté comme une preuve d'intégration.
+          command -v redis-server
+          redis-server --version
+      - name: Tests egress unitaires + intégration (JUnit)
+        working-directory: gateway
+        run: |
+          set -euo pipefail
+          uv sync
+          uv run pytest -q \
+            --junitxml="$GITHUB_WORKSPACE/egress-junit.xml" \
+            tests/test_egress_lock.py \
+            tests/test_egress_policy.py \
+            tests/test_egress_policy_generator.py \
+            tests/test_egress_policy_publisher.py \
+            tests/test_egress_watcher.py \
+            tests/test_egress_watcher_source.py \
+            tests/test_egress_dns_filtering.py \
+            tests/test_egress_dns_rebinding.py \
+            tests/test_egress_dns_rebind_guard_b5253.py \
+            tests/test_egress_dns_cache_b5233.py \
+            tests/test_egress_dns_resilience_b5234.py \
+            tests/test_dns_resolver_contract.py \
+            tests/test_egress_doh_dot_b5254.py \
+            tests/test_worker_fencing_arq.py \
+            tests/test_worker_redis_loss_b5251.py \
+            tests/test_arq_adapter.py
+      - name: Publier le rapport JUnit (toujours)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: egress-unit-integration-junit
+          path: egress-junit.xml
+          if-no-files-found: warn
+          retention-days: 14
+
+  egress-runtime-docker:
+    name: egress runtime Docker (stack réelle)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      EGRESS_DYNAMIC: "1"
+      EGRESS_WATCHER_ENABLED: "1"
+      EGRESS_DNS_UPSTREAM: "127.0.0.11"
+      # Garde B5.2.5.3 : exemption rebind autorisée uniquement en test explicite.
+      EGRESS_ENVIRONMENT: "test"
+      EGRESS_DNS_REBIND_OK: "target.test,other.test"
+    steps:
+      - uses: actions/checkout@v7
+      - name: Clés Ed25519 ÉPHÉMÈRES de test (runner jetable, jamais commitées)
+        run: |
+          set -euo pipefail
+          mkdir -p egress-gateway/keys artifacts
+          if [ ! -f egress-gateway/keys/egress-policy.key ]; then
+            openssl genpkey -algorithm ED25519 -out egress-gateway/keys/egress-policy.key
+            openssl pkey -in egress-gateway/keys/egress-policy.key -pubout \
+              -out egress-gateway/keys/egress-policy.pub
+          fi
+          test -s egress-gateway/keys/egress-policy.pub
+      - name: Démarrer la stack complète (images compose, profil egress-test)
+        run: |
+          set -euo pipefail
+          docker compose --profile egress-test up -d --build
+          for i in $(seq 1 60); do
+            if docker compose exec -T worker python3 -c "pass" 2>/dev/null \
+               && docker compose exec -T gateway python3 -c "pass" 2>/dev/null \
+               && docker compose exec -T egress-gateway test -f /etc/nginx/nginx.conf 2>/dev/null; then
+              echo "stack prête (boucle $i)"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "stack non prête après 600 s" >&2
+          docker compose ps >&2 || true
+          exit 1
+      - name: Harnais runtime B5.2.1.9 adapté B5.2.5.1 (rapports JUnit + log)
+        run: |
+          set -euo pipefail
+          python3 gateway/tests/runtime_egress_b5219.py \
+            --junit artifacts/runtime-junit.xml 2>&1 | tee artifacts/runtime-b5219.log
+      # B5.2.5.4 : frontière DoH/DoT (DoT bloqué, DoH selon SNI, DoH-wire
+      # RFC 8484 sur SNI autorisé = limite DEC-010 documentée, jamais
+      # « tout DoH bloqué »). S'exécute après b5219 : il réutilise
+      # l'engagement ENG_A créé par son setup et exige l'env test ci-dessus
+      # (EGRESS_ENVIRONMENT=test, garde B5.2.5.3).
+      - name: Harnais runtime DoH/DoT B5.2.3.6/B5.2.5.4 (runtime Docker)
+        run: |
+          set -euo pipefail
+          python3 gateway/tests/runtime_dns_b5236.py 2>&1 | tee artifacts/runtime-b5236-doh-dot.log
+      - name: Collecter logs et état des conteneurs (toujours)
+        if: always()
+        run: |
+          mkdir -p artifacts
+          docker compose --profile egress-test logs --no-color > artifacts/compose-logs.txt 2>&1 || true
+          docker compose --profile egress-test ps -a > artifacts/compose-ps.txt 2>&1 || true
+          WORKER_ID="$(docker compose ps -q worker 2>/dev/null || true)"
+          if [ -n "$WORKER_ID" ]; then
+            docker top "$WORKER_ID" > artifacts/worker-top.txt 2>&1 || true
+            docker inspect "$WORKER_ID" > artifacts/worker-inspect.json 2>&1 || true
+          fi
+          true
+      - name: Publier artefacts runtime (toujours)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: egress-runtime-${{ github.run_id }}
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Nettoyage (toujours)
+        if: always()
+        run: docker compose --profile egress-test down -v --remove-orphans || true
