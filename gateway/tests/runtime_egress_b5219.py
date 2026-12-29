@@ -108,6 +108,34 @@ def expect_eventually(name: str, mode: str, arg: str, want: str, timeout: float 
     record(name, False, f"({line}) après {timeout}s")
 
 
+def _wait_serving(domain: str, timeout: float = 30.0) -> bool:
+    """Attend (borné, SANS enregistrer de vérification) que le sas serve
+    réellement `domain` depuis le Worker : DNS résolu (dnsmasq), HTTP (:80)
+    et HTTPS (:443/SNI) servis — exactement les chemins dont le sous-job
+    httpx a besoin (`httpx -u <hôte>` sonde les deux schémas).
+
+    M2 — race d'activation corrigée : le marqueur `.activation-ok`
+    (coordination hôte↔driver) ne doit être levé qu'après cette
+    vérification. Sinon le sous-job httpx peut courir dans la fenêtre
+    publication→activation du watcher (~2 s de polling + rechargement
+    dnsmasq/nginx) et ne découvrir aucun hôte (items=0 — constaté en CI
+    run 52635982560, 58/60 ; le run push 52633836666 avait réussi par
+    chance de timing). Les flux hold/phase-run vérifiaient déjà le service
+    (wait_active + sondes) avant touch_activation ; cette garde aligne le
+    flux httpx-task sur le même contrat. Le bail du driver est renouvelé
+    par son watchdog (lease/3) pendant l'attente.
+    """
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if probe("dns", domain).startswith("RESULTAT:OK"):
+            if probe("http", domain).startswith("RESULTAT:OK") and probe(
+                "https", domain
+            ).startswith("RESULTAT:OK"):
+                return True
+        time.sleep(1)
+    return False
+
+
 def driver(*args: str, timeout: int = 300) -> subprocess.CompletedProcess[str]:
     return compose(
         "exec", "-T", "-e", "PYTHONPATH=/app", "gateway",
@@ -425,6 +453,16 @@ def main() -> int:
     httpx_task = driver_bg("httpx-task", ENG_A)
     buf = read_bg(httpx_task, "politique publiee", timeout=120)
     record("httpx-task politique publiée", "RESULTAT:OK httpx-task politique publiee" in buf, buf.strip().splitlines()[-1] if buf.strip() else "")
+    # M2 — garde d'activation (voir `_wait_serving`) : ne lever le marqueur
+    # que lorsque le sas sert réellement la politique (dns+http+https), sinon
+    # le sous-job httpx peut s'exécuter avant l'application du fragment
+    # (items=0 — race constatée en CI run 52635982560).
+    if not _wait_serving("target.test"):
+        print(
+            "[WARN] sas pas confirmé servant target.test en 30 s — marqueur "
+            "levé quand même ; un échec httpx-task aurait cette cause racine.",
+            file=sys.stderr,
+        )
     touch_activation()
     try:
         rest, _ = httpx_task.communicate(timeout=300)
