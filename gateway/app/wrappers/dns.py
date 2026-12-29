@@ -108,13 +108,25 @@ class DnsWrapper(ToolWrapper):
             items.append(WrapperItem(
                 kind="ip",
                 value=str(data),
-                metadata={"source": "dig", "record_type": "A", "ttl": ttl, "section": section, "domain": domain}
+                metadata={
+                    "source": "dig",
+                    "record_type": "A",
+                    "ttl": ttl,
+                    "section": section,
+                    "domain": domain,
+                }
             ))
         elif rtype_name == "AAAA":
             items.append(WrapperItem(
                 kind="ipv6",
                 value=str(data),
-                metadata={"source": "dig", "record_type": "AAAA", "ttl": ttl, "section": section, "domain": domain}
+                metadata={
+                    "source": "dig",
+                    "record_type": "AAAA",
+                    "ttl": ttl,
+                    "section": section,
+                    "domain": domain,
+                }
             ))
         elif rtype_name == "MX":
             # data = "preference exchange"
@@ -124,37 +136,74 @@ class DnsWrapper(ToolWrapper):
                     items.append(WrapperItem(
                         kind="mx",
                         value=parts[1].rstrip(".").lower(),
-                        metadata={"source": "dig", "record_type": "MX", "preference": parts[0], "ttl": ttl, "section": section, "domain": domain}
+                        metadata={
+                            "source": "dig",
+                            "record_type": "MX",
+                            "preference": parts[0],
+                            "ttl": ttl,
+                            "section": section,
+                            "domain": domain,
+                        }
                     ))
         elif rtype_name == "TXT":
             items.append(WrapperItem(
                 kind="txt",
                 value=str(data).strip('"'),
-                metadata={"source": "dig", "record_type": "TXT", "ttl": ttl, "section": section, "domain": domain}
+                metadata={
+                    "source": "dig",
+                    "record_type": "TXT",
+                    "ttl": ttl,
+                    "section": section,
+                    "domain": domain,
+                }
             ))
         elif rtype_name == "NS":
             items.append(WrapperItem(
                 kind="nameserver",
                 value=str(data).rstrip(".").lower(),
-                metadata={"source": "dig", "record_type": "NS", "ttl": ttl, "section": section, "domain": domain}
+                metadata={
+                    "source": "dig",
+                    "record_type": "NS",
+                    "ttl": ttl,
+                    "section": section,
+                    "domain": domain,
+                }
             ))
         elif rtype_name == "CNAME":
             items.append(WrapperItem(
                 kind="cname",
                 value=str(data).rstrip(".").lower(),
-                metadata={"source": "dig", "record_type": "CNAME", "ttl": ttl, "section": section, "domain": domain}
+                metadata={
+                    "source": "dig",
+                    "record_type": "CNAME",
+                    "ttl": ttl,
+                    "section": section,
+                    "domain": domain,
+                }
             ))
         elif rtype_name == "SOA":
             items.append(WrapperItem(
                 kind="soa",
                 value=str(data),
-                metadata={"source": "dig", "record_type": "SOA", "ttl": ttl, "section": section, "domain": domain}
+                metadata={
+                    "source": "dig",
+                    "record_type": "SOA",
+                    "ttl": ttl,
+                    "section": section,
+                    "domain": domain,
+                }
             ))
         else:
             items.append(WrapperItem(
                 kind="dns_record",
                 value=f"{rtype_name} {data}",
-                metadata={"source": "dig", "record_type": rtype_name, "ttl": ttl, "section": section, "domain": domain}
+                metadata={
+                    "source": "dig",
+                    "record_type": rtype_name,
+                    "ttl": ttl,
+                    "section": section,
+                    "domain": domain,
+                }
             ))
 
         return items
@@ -279,7 +328,12 @@ class DnsxWrapper(ToolWrapper):
                 items.append(WrapperItem(
                     kind="mx",
                     value=mx.get("host", "").rstrip(".").lower(),
-                    metadata={"source": "dnsx", "record_type": "MX", "preference": mx.get("preference"), "host": host}
+                    metadata={
+                        "source": "dnsx",
+                        "record_type": "MX",
+                        "preference": mx.get("preference"),
+                        "host": host,
+                    }
                 ))
 
             # TXT

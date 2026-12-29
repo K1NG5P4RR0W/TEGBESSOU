@@ -11,9 +11,12 @@ Sortie : certificats avec SAN, émetteur, validité, empreinte SHA256.
 from __future__ import annotations
 
 import json
+import logging
 import re
 
 from app.wrappers.base import ToolWrapper, WrapperItem, WrapperResult
+
+logger = logging.getLogger(__name__)
 
 _DOMAIN_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$")
 
@@ -80,8 +83,13 @@ class CrtShWrapper(ToolWrapper):
                     exp_date = datetime.fromisoformat(not_after.replace("Z", "+00:00"))
                     if exp_date < datetime.now(exp_date.tzinfo):
                         continue
-                except Exception:
-                    pass
+                except Exception as exc:
+                    # Date illisible : le filtre d'expiration ne s'applique
+                    # pas à cette entrée — trace explicite (pas de pass
+                    # silencieux, S110).
+                    logger.debug(
+                        "filtre expiration CT : date illisible %r (%s)", not_after, exc
+                    )
 
             # name_value contient les SAN (souvent un par ligne)
             san_list = []

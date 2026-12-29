@@ -10,13 +10,26 @@ from app.execution.adapter import JobNotFoundError, JobResult, JobSpec, JobTimeo
 from app.execution.inmemory_adapter import InMemoryAdapter
 from app.modules.recon_m1_osint import OSINTModule, OSINTModuleWrapper, create_osint_module_spec
 from app.security.agent_permissions import AgentPermissions
-from app.wrappers.asn_intel import AmassIntelWrapper, IrrWrapper, RdapIpWrapper
+from app.wrappers.asn_intel import (
+    AmassIntelWrapper,
+    IrrWrapper,
+    RdapIpWrapper,
+)
+from app.wrappers.asn_intel import (
+    InvalidTargetError as AsnIntelInvalidTargetError,
+)
 from app.wrappers.base import WrapperItem, WrapperResult
 from app.wrappers.cert_transparency import CertSpotterWrapper, CrtShWrapper
 from app.wrappers.dns import DnsWrapper, DnsxWrapper, SpfDmarcWrapper
 from app.wrappers.github_leaks import GitDorkerWrapper, GithoundWrapper, GitHubSubdomainsWrapper
 from app.wrappers.linked_assets import AnalyticsWrapper, FaviconHashWrapper
-from app.wrappers.whois_rdap import RdapWrapper, WhoisRdapWrapper
+from app.wrappers.whois_rdap import (
+    InvalidTargetError as WhoisRdapInvalidTargetError,
+)
+from app.wrappers.whois_rdap import (
+    RdapWrapper,
+    WhoisRdapWrapper,
+)
 
 ENGAGEMENT_ID = str(uuid.uuid4())
 SCOPE_RULES = [
@@ -44,12 +57,18 @@ class AllowAllGate:
 class MockFailingAdapter(InMemoryAdapter):
     """Adaptateur qui simule des échecs pour tester la gestion d'erreurs."""
 
-    def __init__(self, fail_tools: set[str] | None = None, timeout_tools: set[str] | None = None) -> None:
+    def __init__(
+        self,
+        fail_tools: set[str] | None = None,
+        timeout_tools: set[str] | None = None,
+    ) -> None:
         super().__init__()
         self._fail_tools = fail_tools or set()
         self._timeout_tools = timeout_tools or set()
 
-    async def get_result(self, job_id: uuid.UUID, *, timeout_seconds: float | None = None) -> JobResult:
+    async def get_result(
+        self, job_id: uuid.UUID, *, timeout_seconds: float | None = None
+    ) -> JobResult:
         job = self._jobs.get(job_id)
         if job is None:
             raise JobNotFoundError(f"Job {job_id} introuvable")
@@ -261,16 +280,16 @@ class TestOSINTValidation:
     def test_wrappers_validate_target_format(self) -> None:
         """Vérifie que les wrappers valident le format des cibles."""
         # Domaine invalide -> InvalidTargetError
-        with pytest.raises(Exception):
+        with pytest.raises(WhoisRdapInvalidTargetError):
             WhoisRdapWrapper().build_args("invalid..domain")
 
         # IP invalide pour rdap-ip -> InvalidTargetError
-        with pytest.raises(Exception):
+        with pytest.raises(AsnIntelInvalidTargetError):
             RdapIpWrapper().build_args("not.an.ip")
 
         # amass-intel accepte toute chaîne non vide (traité comme org si pas domaine/ASN/IP)
         # mais rejette la chaîne vide
-        with pytest.raises(Exception):
+        with pytest.raises(AsnIntelInvalidTargetError):
             AmassIntelWrapper().build_args("")
 
     def test_osint_allowlist_enforced_in_wrappers(self) -> None:
@@ -402,8 +421,11 @@ class TestOSINTValidation:
                 "githound": GithoundWrapper(),
             }[tool_name]
 
-            args = wrapper_class.build_args("example.com" if tool_name != "rdap-ip" else "1.2.3.4/24")
-            assert args[0] == expected_binary, f"{tool_name}: expected {expected_binary}, got {args[0]}"
+            target = "example.com" if tool_name != "rdap-ip" else "1.2.3.4/24"
+            args = wrapper_class.build_args(target)
+            assert args[0] == expected_binary, (
+                f"{tool_name}: expected {expected_binary}, got {args[0]}"
+            )
 
     # --- 8. Modèles Checkpoint, PhaseExecution, WorkflowExecution non dupliqués ---
 
@@ -437,7 +459,9 @@ class TestOSINTValidation:
     async def test_osint_module_wrapper_integration(self) -> None:
         """Test d'intégration via OSINTModuleWrapper."""
         adapter = InMemoryAdapter()
-        module = OSINTModule(adapter, agent_task_gate=AllowAllGate())
+        # Construction du module vérifiée sans liaison (F841) : le test
+        # n'exerce que le chemin OSINTModuleWrapper ci-dessous.
+        OSINTModule(adapter, agent_task_gate=AllowAllGate())
 
         # Simuler exécution via wrapper
         wrapper = OSINTModuleWrapper()
@@ -523,7 +547,8 @@ class TestOSINTValidation:
     async def test_module_respects_depth_config(self) -> None:
         """Vérifie que la config depth contrôle les outils deep."""
         adapter = InMemoryAdapter()
-        module = OSINTModule(adapter, agent_task_gate=AllowAllGate())
+        # Construction du module vérifiée sans liaison (F841).
+        OSINTModule(adapter, agent_task_gate=AllowAllGate())
 
         # depth=standard -> pas d'outils deep
         config_standard: dict[str, Any] = {"target": "example.com", "depth": "standard"}
@@ -532,5 +557,4 @@ class TestOSINTValidation:
         assert "github-subdomains" not in tools_standard
 
         # depth=deep -> outils deep inclus
-        config_deep = {"target": "example.com", "depth": "deep"}
         # La logique est dans run() : if depth == "deep" -> exécute deep_tools

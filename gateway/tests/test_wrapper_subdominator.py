@@ -1,7 +1,7 @@
 import pytest
 
 from app.wrappers.base import WrapperResult
-from app.wrappers.subdominator import SubdominatorWrapper
+from app.wrappers.subdominator import InvalidTargetError, SubdominatorWrapper
 
 SAMPLE = "\n".join([
     '{"subdomain":"api.example.com","source":"crt.sh"}',
@@ -34,7 +34,7 @@ def test_build_args_is_a_list_no_shell() -> None:
 def test_build_args_rejects_bad_targets() -> None:
     w = SubdominatorWrapper()
     for bad in ["", "not a domain", "http://x.com", "a;rm -rf /", "127.0.0.1", "example"]:
-        with pytest.raises(Exception):
+        with pytest.raises(InvalidTargetError):
             w.build_args(bad)
 
 
@@ -69,5 +69,5 @@ def test_parse_filters_other_domains() -> None:
 
 def test_build_args_rejects_empty_target() -> None:
     w = SubdominatorWrapper()
-    with pytest.raises(Exception):
+    with pytest.raises(InvalidTargetError):
         w.build_args("")

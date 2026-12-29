@@ -141,7 +141,11 @@ class AmassIntelWrapper(ToolWrapper):
                         items.append(WrapperItem(
                             kind=key,
                             value=str(val),
-                            metadata={"source": "amass", "type": result_type, "target": target_clean}
+                            metadata={
+                                "source": "amass",
+                                "type": result_type,
+                                "target": target_clean,
+                            }
                         ))
 
         return WrapperResult(tool=self.name, target=target_clean, items=items)

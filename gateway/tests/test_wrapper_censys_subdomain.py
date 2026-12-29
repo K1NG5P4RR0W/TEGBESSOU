@@ -1,6 +1,6 @@
 import pytest
 
-from app.wrappers.censys_subdomain import CensysSubdomainWrapper
+from app.wrappers.censys_subdomain import CensysSubdomainWrapper, InvalidTargetError
 
 MOCK_JSON = {
     "result": {
@@ -43,7 +43,7 @@ def test_build_args_without_credentials_returns_error() -> None:
 def test_build_args_rejects_bad_targets() -> None:
     w = CensysSubdomainWrapper(api_id="id", api_secret="secret")
     for bad in ["", "not a domain", "http://x.com", "a;rm -rf /", "127.0.0.1", "example"]:
-        with pytest.raises(Exception):
+        with pytest.raises(InvalidTargetError):
             w.build_args(bad)
 
 
@@ -87,5 +87,5 @@ def test_parse_handles_error_output() -> None:
 
 def test_build_args_rejects_empty_target() -> None:
     w = CensysSubdomainWrapper(api_id="id", api_secret="secret")
-    with pytest.raises(Exception):
+    with pytest.raises(InvalidTargetError):
         w.build_args("")

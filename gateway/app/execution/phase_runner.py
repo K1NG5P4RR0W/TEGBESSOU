@@ -20,7 +20,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -220,7 +220,10 @@ class PhaseRunner:
         if not callable(loader):
             return module
         try:
-            return await loader(module.id)
+            # `load_fresh` est typé `(str) -> Awaitable[ModuleSpec]` ; le
+            # getattr défensif (doubles de test) perd l'annotation : le
+            # résultat est recasté au type déclaré.
+            return cast("ModuleSpec", await loader(module.id))
         except ModuleNotFoundError as exc:
             raise PhaseRunnerError(
                 f"module {module.id} introuvable au rechargement avant exécution "

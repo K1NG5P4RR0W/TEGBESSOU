@@ -49,34 +49,51 @@ from app.security.scope import ScopeRule, coerce_scope_rules, evaluate
 
 
 def _engagement_policy_seq_name(engagement_id: uuid.UUID) -> str:
-    """Return the sequence name for an engagement's policy_version allocation."""
-    return f"engagement_{engagement_id}_policy_version_seq"
+    """Return the sequence name for an engagement's policy_version allocation.
+
+    Contraintes PostgreSQL sur l'identifiant (détectées par le test M1
+    `test_generate_auto_allocates_monotonic_policy_version`) :
+    - ≤ 63 octets (NAMEDATALEN-1) : l'ancien suffixe `_policy_version_seq`
+      portait le nom à 66 (NameTooLongError) ;
+    - pas de tiret : l'UUID est rendu en `.hex` (32 caractères, représentation
+      bijective, identifiant non quoté valide).
+    Nom final : `engagement_` (11) + hex (32) + `_policy_seq` (11) = 54.
+    """
+    return f"engagement_{engagement_id.hex}_policy_seq"
 
 
-def _ensure_policy_seq_available(session: AsyncSession, engagement_id: uuid.UUID) -> None:
+async def _ensure_policy_seq_available(
+    session: AsyncSession, engagement_id: uuid.UUID
+) -> None:
     """Ensure the policy_version sequence exists for the engagement; create if missing."""
     seq_name = _engagement_policy_seq_name(engagement_id)
-    result = session.execute(
-        text(
-            "SELECT 1 FROM pg_sequences WHERE schemaname = 'public' AND sequencename = :name"
-        ),
-        {"name": seq_name},
+    result = (
+        await session.execute(
+            text(
+                "SELECT 1 FROM pg_sequences WHERE schemaname = 'public' "
+                "AND sequencename = :name"
+            ),
+            {"name": seq_name},
+        )
     ).fetchone()
     if result is None:
-        session.execute(
+        # `seq_name` dérive exclusivement d'un `uuid.UUID` (identifiant sûr,
+        # aucune entrée externe) : interpolation directe acceptée pour un
+        # nom d'objet SQL (non paramétrable par bind).
+        await session.execute(
             text(
-                "CREATE SEQUENCE IF NOT EXISTS engagement_"
-                "_policy_version_seq START 1 INCREMENT 1 NO MAXVALUE NO CYCLE"
-            ).format(seq_name=seq_name),
+                f"CREATE SEQUENCE IF NOT EXISTS {seq_name} "
+                "START 1 INCREMENT 1 NO MAXVALUE NO CYCLE"
+            )
         )
         # Advance past 0 so nextval starts at 1
-        session.execute(text(f"SELECT SETVAL('{seq_name}', 1, false)"))
+        await session.execute(text(f"SELECT SETVAL('{seq_name}', 1, false)"))
 
 
-def _get_next_policy_version(session: AsyncSession, engagement_id: uuid.UUID) -> int:
+async def _get_next_policy_version(session: AsyncSession, engagement_id: uuid.UUID) -> int:
     """Allocate the next policy_version atomically via the engagement sequence."""
     seq_name = _engagement_policy_seq_name(engagement_id)
-    result = session.execute(text(f"SELECT nextval('{seq_name}')")).scalar_one()
+    result = (await session.execute(text(f"SELECT nextval('{seq_name}')"))).scalar_one()
     return int(result)
 
 DEFAULT_POLICY_TTL = dt.timedelta(hours=8)
@@ -281,8 +298,8 @@ class EgressPolicyGenerator:
 
         # Allocation atomique de policy_version si non fourni
         if policy_version is None:
-            _ensure_policy_seq_available(self._session, engagement.id)
-            policy_version = _get_next_policy_version(self._session, engagement.id)
+            await _ensure_policy_seq_available(self._session, engagement.id)
+            policy_version = await _get_next_policy_version(self._session, engagement.id)
 
         scope_rules = await self._gate.load_scope_rules(engagement_id)
         return await self._generate(
@@ -325,8 +342,8 @@ class EgressPolicyGenerator:
 
         # Allocation atomique de policy_version si non fournie
         if policy_version is None:
-            _ensure_policy_seq_available(self._session, engagement.id)
-            policy_version = _get_next_policy_version(self._session, engagement.id)
+            await _ensure_policy_seq_available(self._session, engagement.id)
+            policy_version = await _get_next_policy_version(self._session, engagement.id)
 
         rules = coerce_scope_rules(scope_rules)
         created_at = (now or dt.datetime.now(tz=dt.UTC)).astimezone(dt.UTC)

@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import re
 import struct
+import tempfile
+from pathlib import Path
 
 from app.wrappers.base import ToolWrapper, WrapperItem, WrapperResult
 
@@ -159,6 +161,11 @@ class FaviconHashWrapper(ToolWrapper):
     def __init__(self, *, timeout: int = 10, user_agent: str = "Mozilla/5.0") -> None:
         self.timeout = timeout
         self.user_agent = user_agent
+        # Répertoire temporaire propre à l'instance (S108) : plus de chemin
+        # partagé /tmp/favicon.ico — pas de collision entre jobs concurrents,
+        # nettoyage automatique à la libération de l'instance.
+        self._tmpdir = tempfile.TemporaryDirectory(prefix="tegbessou-favicon-")
+        self._favicon_path = str(Path(self._tmpdir.name) / "favicon.ico")
 
     def build_args(self, target: str) -> list[str]:
         domain = target.strip().lower()
@@ -173,7 +180,7 @@ class FaviconHashWrapper(ToolWrapper):
             "-m", str(self.timeout),
             "-A", self.user_agent,
             "-w", "%{http_code}",
-            "-o", "/tmp/favicon.ico",
+            "-o", self._favicon_path,
             f"https://{domain}/favicon.ico"
         ]
 
@@ -196,7 +203,7 @@ class FaviconHashWrapper(ToolWrapper):
 
         # Lire le fichier favicon et calculer le hash
         try:
-            with open("/tmp/favicon.ico", "rb") as f:
+            with open(self._favicon_path, "rb") as f:
                 favicon_data = f.read()
         except OSError:
             return self._try_other_paths(domain)

@@ -314,7 +314,8 @@ async def run_agent_task(
     3. Vérifie l'intégrité du contexte (engagement, agent, task_id).
     4. Vérifie le kill-switch global et l'annulation individuelle.
     5. Vérifie que la cible et les outils sont autorisés par les permissions.
-    6. Instancie le module approprié avec un adaptateur d'exécution (InMemoryAdapter pour les sous-jobs).
+    6. Instancie le module approprié avec un adaptateur d'exécution
+       (sous-jobs Arq réels via `WorkerToolAdapter`).
     7. Exécute le module et collecte les assets.
     4. Retourne un AgentResult normalisé.
 
@@ -333,7 +334,11 @@ async def run_agent_task(
     try:
         task = AgentTask.from_json(task_json)
     except Exception as exc:
-        return _agent_result_error(task_id, task.agent_id if hasattr(task, 'agent_id') else "unknown", task.engagement_id if hasattr(task, 'engagement_id') else uuid.uuid4(), f"AgentTask invalide: {exc}")
+        # `task` est non lié si la désérialisation a échoué : replis
+        # explicites (jamais de référence à `task` non défini).
+        return _agent_result_error(
+            task_id, "unknown", uuid.uuid4(), f"AgentTask invalide: {exc}"
+        )
 
     # 1bis. Garde de reprise après perte Redis (B5.2.5.1) : une tâche enfilée
     # avant une perte connue et sans fencing vérifiable n'est PAS reprise —
@@ -364,28 +369,46 @@ async def run_agent_task(
             f"Redis indisponible au démarrage de la tâche — refus fail-closed : {exc}",
         )
     if context_data is None:
-        return _agent_result_error(task_id, task.agent_id, task.engagement_id, f"Contexte agent introuvable: {task.context_ref}")
+        return _agent_result_error(
+            task_id, task.agent_id, task.engagement_id,
+            f"Contexte agent introuvable: {task.context_ref}",
+        )
 
     try:
         context = AgentContext.from_json(context_data)
     except Exception as exc:
-        return _agent_result_error(task_id, task.agent_id, task.engagement_id, f"Contexte invalide: {exc}")
+        return _agent_result_error(
+            task_id, task.agent_id, task.engagement_id, f"Contexte invalide: {exc}"
+        )
 
     # 3. Vérifier l'intégrité du contexte
     if context.task_id != task.id:
-        return _agent_result_error(task_id, task.agent_id, task.engagement_id, "task_id du contexte ne correspond pas à la tâche")
+        return _agent_result_error(
+            task_id, task.agent_id, task.engagement_id,
+            "task_id du contexte ne correspond pas à la tâche",
+        )
     if context.engagement_id != task.engagement_id:
-        return _agent_result_error(task_id, task.agent_id, task.engagement_id, "engagement_id du contexte ne correspond pas à la tâche")
+        return _agent_result_error(
+            task_id, task.agent_id, task.engagement_id,
+            "engagement_id du contexte ne correspond pas à la tâche",
+        )
     if context.agent_id != task.agent_id:
-        return _agent_result_error(task_id, task.agent_id, task.engagement_id, "agent_id du contexte ne correspond pas à la tâche")
+        return _agent_result_error(
+            task_id, task.agent_id, task.engagement_id,
+            "agent_id du contexte ne correspond pas à la tâche",
+        )
 
     # 4/5. Vérifier le kill-switch global et l'annulation individuelle
     # (Redis indisponible => refus fail-closed explicite, B5.2.5.1)
     try:
         if await redis.get(global_kill_key):
-            return _agent_result_error(task_id, task.agent_id, task.engagement_id, "Kill-switch global actif")
+            return _agent_result_error(
+                task_id, task.agent_id, task.engagement_id, "Kill-switch global actif"
+            )
         if await redis.get(cancel_key):
-            return _agent_result_error(task_id, task.agent_id, task.engagement_id, "Tâche annulée")
+            return _agent_result_error(
+                task_id, task.agent_id, task.engagement_id, "Tâche annulée"
+            )
     except (RedisError, OSError) as exc:
         return _agent_result_error(
             task_id,
@@ -397,22 +420,30 @@ async def run_agent_task(
     # 6. Récupérer les permissions du contexte
     permissions_data = context.permissions
     if not isinstance(permissions_data, dict) or not permissions_data:
-        return _agent_result_error(task_id, task.agent_id, task.engagement_id, "Permissions absentes du contexte")
+        return _agent_result_error(
+            task_id, task.agent_id, task.engagement_id, "Permissions absentes du contexte"
+        )
 
     try:
         permissions = AgentPermissions.model_validate(permissions_data)
     except Exception as exc:
-        return _agent_result_error(task_id, task.agent_id, task.engagement_id, f"Permissions invalides: {exc}")
+        return _agent_result_error(
+            task_id, task.agent_id, task.engagement_id, f"Permissions invalides: {exc}"
+        )
 
     # 7. Vérifier la cible
     target = task.input.get("target")
     targets = task.input.get("targets", [])
     if target:
         if not _target_allowed(target, permissions):
-            return _agent_result_error(task_id, task.agent_id, task.engagement_id, f"Cible non autorisée: {target}")
+            return _agent_result_error(
+                task_id, task.agent_id, task.engagement_id, f"Cible non autorisée: {target}"
+            )
     for t in targets:
         if not _target_allowed(t, permissions):
-            return _agent_result_error(task_id, task.agent_id, task.engagement_id, f"Cible non autorisée: {t}")
+            return _agent_result_error(
+                task_id, task.agent_id, task.engagement_id, f"Cible non autorisée: {t}"
+            )
 
     # 8. Vérifier les outils demandés
     module_id = task.input.get("module_id")
@@ -420,7 +451,9 @@ async def run_agent_task(
     requested_tools = module_config.get("tools", [])
     for tool in requested_tools:
         if tool not in permissions.allowed_tools:
-            return _agent_result_error(task_id, task.agent_id, task.engagement_id, f"Outil non autorisé: {tool}")
+            return _agent_result_error(
+                task_id, task.agent_id, task.engagement_id, f"Outil non autorisé: {tool}"
+            )
 
     # 8bis. Fencing Egress (B5.2.1.7) : si le parent porte un fencing, il
     # doit être courant **maintenant** (Redis injoignable => refus).
@@ -499,7 +532,11 @@ async def run_agent_task(
             assets = await module.run(
                 engagement_id=str(task.engagement_id),
                 scope_rules=scope_rules,
-                config={**module_config, "target": target or targets[0] if targets else "", "passive_only": module_config.get("passive_only", True)},
+                config={
+                    **module_config,
+                    "target": target or targets[0] if targets else "",
+                    "passive_only": module_config.get("passive_only", True),
+                },
             )
         else:
             return AgentResult.model_validate(
@@ -577,12 +614,19 @@ async def run_agent_task(
             pass
 
         if watch_task in done:
-            return _agent_result_error(task_id, task.agent_id, task.engagement_id, "Tâche tuée (kill-switch ou annulation)", AgentResultStatus.KILLED)
+            return _agent_result_error(
+                task_id, task.agent_id, task.engagement_id,
+                "Tâche tuée (kill-switch ou annulation)", AgentResultStatus.KILLED,
+            )
         else:
-            return _agent_result_error(task_id, task.agent_id, task.engagement_id, "Timeout", AgentResultStatus.FAILED)
+            return _agent_result_error(
+                task_id, task.agent_id, task.engagement_id, "Timeout", AgentResultStatus.FAILED
+            )
 
     except Exception as exc:
-        return _agent_result_error(task_id, task.agent_id, task.engagement_id, f"Erreur interne: {exc}")
+        return _agent_result_error(
+            task_id, task.agent_id, task.engagement_id, f"Erreur interne: {exc}"
+        )
     finally:
         # Redis peut être indisponible à ce stade (perte en cours de job) :
         # la suppression de la clé d'annulation est best-effort — elle ne

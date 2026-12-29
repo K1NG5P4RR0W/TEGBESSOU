@@ -1,6 +1,6 @@
 import pytest
 
-from app.wrappers.amass_enum import AmassEnumWrapper
+from app.wrappers.amass_enum import AmassEnumWrapper, InvalidTargetError
 from app.wrappers.base import WrapperResult
 
 SAMPLE = "\n".join([
@@ -48,7 +48,7 @@ def test_build_args_is_a_list_no_shell() -> None:
 def test_build_args_rejects_bad_targets() -> None:
     w = AmassEnumWrapper()
     for bad in ["", "not a domain", "http://x.com", "a;rm -rf /", "127.0.0.1", "example"]:
-        with pytest.raises(Exception):
+        with pytest.raises(InvalidTargetError):
             w.build_args(bad)
 
 
@@ -84,5 +84,5 @@ def test_parse_filters_other_domains() -> None:
 
 def test_build_args_rejects_empty_target() -> None:
     w = AmassEnumWrapper()
-    with pytest.raises(Exception):
+    with pytest.raises(InvalidTargetError):
         w.build_args("")

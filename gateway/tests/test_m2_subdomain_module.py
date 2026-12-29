@@ -237,7 +237,11 @@ class TestM2SubdomainModule:
         # Vérifier que les IPs sont résolues
         for asset in result:
             ips = asset["metadata"]["resolved_ips"]
-            if asset["value"] in ["api.example.com", "mail.example.com", "www.example.com", "dev.example.com", "deploy.example.com"]:
+            resolved_assets = [
+                "api.example.com", "mail.example.com", "www.example.com",
+                "dev.example.com", "deploy.example.com",
+            ]
+            if asset["value"] in resolved_assets:
                 assert len(ips) > 0, f"Pas d'IP résolue pour {asset['value']}"
 
     @pytest.mark.asyncio

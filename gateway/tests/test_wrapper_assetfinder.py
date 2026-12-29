@@ -1,6 +1,6 @@
 import pytest
 
-from app.wrappers.assetfinder import AssetfinderWrapper
+from app.wrappers.assetfinder import AssetfinderWrapper, InvalidTargetError
 from app.wrappers.base import WrapperResult
 
 
@@ -22,7 +22,7 @@ def test_build_args_is_a_list_no_shell() -> None:
 def test_build_args_rejects_bad_targets() -> None:
     w = AssetfinderWrapper()
     for bad in ["", "not a domain", "http://x.com", "a;rm -rf /", "127.0.0.1", "example"]:
-        with pytest.raises(Exception):
+        with pytest.raises(InvalidTargetError):
             w.build_args(bad)
 
 
@@ -51,5 +51,5 @@ def test_parse_filters_other_domains() -> None:
 
 def test_build_args_rejects_empty_target() -> None:
     w = AssetfinderWrapper()
-    with pytest.raises(Exception):
+    with pytest.raises(InvalidTargetError):
         w.build_args("")

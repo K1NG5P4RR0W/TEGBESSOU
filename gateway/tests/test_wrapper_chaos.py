@@ -1,6 +1,6 @@
 import pytest
 
-from app.wrappers.chaos import ChaosWrapper
+from app.wrappers.chaos import ChaosWrapper, InvalidTargetError
 
 
 def test_build_args_basic_with_key() -> None:
@@ -20,7 +20,7 @@ def test_build_args_without_key_returns_error() -> None:
 def test_build_args_rejects_bad_targets() -> None:
     w = ChaosWrapper(api_key="key")
     for bad in ["", "not a domain", "http://x.com", "a;rm -rf /", "127.0.0.1", "example"]:
-        with pytest.raises(Exception):
+        with pytest.raises(InvalidTargetError):
             w.build_args(bad)
 
 
@@ -56,5 +56,5 @@ def test_parse_handles_error_output() -> None:
 
 def test_build_args_rejects_empty_target() -> None:
     w = ChaosWrapper(api_key="key")
-    with pytest.raises(Exception):
+    with pytest.raises(InvalidTargetError):
         w.build_args("")

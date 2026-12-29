@@ -19,6 +19,7 @@ Niveaux de preuve distingués (DEC-012 D6) :
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import uuid
 from pathlib import Path
@@ -73,9 +74,11 @@ class _StubGate:
 # --------------------------------------------------------------------------- #
 
 
-def _settings_with_env(value: str | None) -> Settings:
-    import pytest
-    monkeypatch = pytest.MonkeyPatch()
+def _settings_with_env(monkeypatch: pytest.MonkeyPatch, value: str | None) -> Settings:
+    # MonkeyPatch du fixture (undo automatique après le test) : un
+    # MonkeyPatch manuel non annulé fuitait la dernière valeur dans
+    # os.environ et tuait au démarrage les sous-processus worker réels
+    # (B5.2.1.7/B5.2.5.1) exécutés plus loin dans la suite complète.
     if value is None:
         monkeypatch.delenv("EGRESS_DYNAMIC", raising=False)
     else:
@@ -83,14 +86,14 @@ def _settings_with_env(value: str | None) -> Settings:
     return Settings(_env_file=None)
 
 
-def test_r3_gateway_canonical_values_only(monkeypatch) -> None:
+def test_r3_gateway_canonical_values_only(monkeypatch: pytest.MonkeyPatch) -> None:
     """Seuls "0"/"1" (et l'absence = défaut sûr "0") sont admis côté Gateway."""
-    assert _settings_with_env("0").egress_dynamic is False
-    assert _settings_with_env("1").egress_dynamic is True
-    assert _settings_with_env(None).egress_dynamic is False
+    assert _settings_with_env(monkeypatch, "0").egress_dynamic is False
+    assert _settings_with_env(monkeypatch, "1").egress_dynamic is True
+    assert _settings_with_env(monkeypatch, None).egress_dynamic is False
     for invalid in ("true", "false", "yes", "no", "", "2", "True", "01", " 1", "on"):
         with pytest.raises(ValidationError):
-            _settings_with_env(invalid)
+            _settings_with_env(monkeypatch, invalid)
 
 
 def test_r3_egress_entrypoint_guard_functional() -> None:
@@ -105,8 +108,13 @@ def test_r3_egress_entrypoint_guard_functional() -> None:
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
         if value is not None:
             env["EGRESS_DYNAMIC"] = value
-        proc = subprocess.run(
-            ["bash", "-c", snippet], env=env, capture_output=True, text=True, timeout=10
+        bash_bin = shutil.which("bash")
+        assert bash_bin is not None, "bash requis pour exécuter le garde d'entrypoint"
+        # snippet = bloc de garde extrait d'egress-gateway/entrypoint.sh, fichier
+        # du dépôt même (source de confiance, pas une entrée non fiable) :
+        # l'exécution intentionnelle de ce bloc est l'objet du test (S603).
+        proc = subprocess.run(  # noqa: S603
+            [bash_bin, "-c", snippet], env=env, capture_output=True, text=True, timeout=10
         )
         return proc.returncode
 
@@ -154,7 +162,7 @@ async def s5_env(session: AsyncSession, engine) -> SimpleNamespace:
     )
     session.add(engagement)
     await session.flush()
-    for mid, ordering, llm_step in ((M1, 10, False), (M2, 20, False)):
+    for mid, _ordering, _llm_step in ((M1, 10, False), (M2, 20, False)):
         existing = await session.get(ModuleRegistry, mid)
         if existing is not None:
             await session.delete(existing)

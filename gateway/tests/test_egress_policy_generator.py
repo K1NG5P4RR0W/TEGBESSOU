@@ -214,6 +214,29 @@ async def test_scope_change_between_generations(
     assert "api.example.com" in p2.allowlist_a
 
 
+async def test_generate_auto_allocates_monotonic_policy_version(
+    session: AsyncSession, private_key: Ed25519PrivateKey
+) -> None:
+    """`policy_version` non fourni : alloué par la séquence PostgreSQL par
+    engagement (monotone, persistante). Chemin corrigé en M1 (les helpers
+    d'allocation étaient synchrones sur une `AsyncSession` — code mort
+    plantant à l'exécution, détecté par mypy strict)."""
+    eng = await _insert_engagement(
+        session, scope=[("domain", "example.com", "in_scope")]
+    )
+    gen = _generator(session, private_key)
+    p1 = await gen.generate_for_engagement(eng.id, now=NOW)
+    p2 = await gen.generate_for_engagement(eng.id, now=NOW)
+    assert p1.policy_version == 1
+    assert p2.policy_version == 2
+    # Séquence par engagement : un autre engagement repart de 1.
+    eng2 = await _insert_engagement(
+        session, scope=[("domain", "other.example.com", "in_scope")]
+    )
+    p3 = await gen.generate_for_engagement(eng2.id, now=NOW)
+    assert p3.policy_version == 1
+
+
 async def test_no_approved_osint_sources_refused(
     session: AsyncSession, private_key: Ed25519PrivateKey
 ) -> None:

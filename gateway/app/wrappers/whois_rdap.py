@@ -162,24 +162,42 @@ class WhoisRdapWrapper(ToolWrapper):
 
         return items
 
-    def _process_whois_field(self, key: str, value: str, domain: str, items: list[WrapperItem]) -> None:
+    def _process_whois_field(
+        self, key: str, value: str, domain: str, items: list[WrapperItem]
+    ) -> None:
         key_lower = key.lower()
 
         if any(k in key_lower for k in ("creation", "created", "registered")):
-            items.append(WrapperItem(kind="creation_date", value=value, metadata={"source": "whois"}))
+            items.append(
+                WrapperItem(kind="creation_date", value=value, metadata={"source": "whois"})
+            )
         elif any(k in key_lower for k in ("expir", "expires")):
-            items.append(WrapperItem(kind="expiration_date", value=value, metadata={"source": "whois"}))
+            items.append(
+                WrapperItem(kind="expiration_date", value=value, metadata={"source": "whois"})
+            )
         elif any(k in key_lower for k in ("updated", "changed", "modified")):
-            items.append(WrapperItem(kind="updated_date", value=value, metadata={"source": "whois"}))
+            items.append(
+                WrapperItem(kind="updated_date", value=value, metadata={"source": "whois"})
+            )
         elif "registrar" in key_lower:
             items.append(WrapperItem(kind="registrar", value=value, metadata={"source": "whois"}))
         elif any(k in key_lower for k in ("name server", "nameserver", "nserver")):
-            items.append(WrapperItem(kind="nameserver", value=value, metadata={"source": "whois"}))
+            items.append(
+                WrapperItem(kind="nameserver", value=value, metadata={"source": "whois"})
+            )
         elif any(k in key_lower for k in ("status", "domain status")):
-            items.append(WrapperItem(kind="domain_status", value=value, metadata={"source": "whois"}))
-        elif any(k in key_lower for k in ("registrant", "owner", "admin", "tech")) and "@" in value:
+            items.append(
+                WrapperItem(kind="domain_status", value=value, metadata={"source": "whois"})
+            )
+        elif any(
+            k in key_lower for k in ("registrant", "owner", "admin", "tech")
+        ) and "@" in value:
             # Email de contact
-            items.append(WrapperItem(kind="contact_email", value=value, metadata={"source": "whois", "field": key}))
+            items.append(
+                WrapperItem(
+                    kind="contact_email", value=value, metadata={"source": "whois", "field": key}
+                )
+            )
 
 
 class RdapWrapper(ToolWrapper):
@@ -205,7 +223,9 @@ class RdapWrapper(ToolWrapper):
             return WrapperResult(tool=self.name, target=domain, items=items)
 
         if "ldhName" in data:
-            items.append(WrapperItem(kind="domain", value=data["ldhName"], metadata={"source": "rdap"}))
+            items.append(
+                WrapperItem(kind="domain", value=data["ldhName"], metadata={"source": "rdap"})
+            )
 
         for event in data.get("events", []):
             action = event.get("eventAction")
@@ -217,7 +237,11 @@ class RdapWrapper(ToolWrapper):
                     "last changed": "updated_date",
                 }
                 kind = kind_map.get(action, action)
-                items.append(WrapperItem(kind=kind, value=date, metadata={"source": "rdap", "event_action": action}))
+                items.append(
+                    WrapperItem(
+                        kind=kind, value=date, metadata={"source": "rdap", "event_action": action}
+                    )
+                )
 
         for entity in data.get("entities", []):
             roles = entity.get("roles", [])
@@ -226,13 +250,23 @@ class RdapWrapper(ToolWrapper):
                 if len(vcard) > 1:
                     for field in vcard[1]:
                         if field[0] == "fn" and field[3]:
-                            items.append(WrapperItem(kind="registrar", value=field[3], metadata={"source": "rdap"}))
+                            items.append(
+                                WrapperItem(
+                                    kind="registrar", value=field[3], metadata={"source": "rdap"}
+                                )
+                            )
 
         for ns in data.get("nameservers", []):
             if "ldhName" in ns:
-                items.append(WrapperItem(kind="nameserver", value=ns["ldhName"], metadata={"source": "rdap"}))
+                items.append(
+                    WrapperItem(
+                        kind="nameserver", value=ns["ldhName"], metadata={"source": "rdap"}
+                    )
+                )
 
         for status in data.get("status", []):
-            items.append(WrapperItem(kind="domain_status", value=status, metadata={"source": "rdap"}))
+            items.append(
+                WrapperItem(kind="domain_status", value=status, metadata={"source": "rdap"})
+            )
 
         return WrapperResult(tool=self.name, target=domain, items=items)

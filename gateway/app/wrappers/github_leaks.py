@@ -106,7 +106,13 @@ class GitDorkerWrapper(ToolWrapper):
         "AWS_SECRET_KEY",
     ]
 
-    def __init__(self, *, timeout: int = 120, tokens: list[str] | None = None, dorks: list[str] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        timeout: int = 120,
+        tokens: list[str] | None = None,
+        dorks: list[str] | None = None,
+    ) -> None:
         self.timeout = timeout
         self.tokens = tokens or []
         self.dorks = dorks or self.GITHUB_DORKS

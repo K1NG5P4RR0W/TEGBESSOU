@@ -309,6 +309,7 @@ async def transition_phase_execution(
     que `services.agent_tasks._cas_task_status`) : chaque source déclarée
     est validée contre la table avant l'UPDATE.
     """
+    sources: tuple[PhaseExecutionStatus, ...]
     if isinstance(expected_from, (str, PhaseExecutionStatus)):
         sources = (PhaseExecutionStatus(expected_from),)
     else:
@@ -319,15 +320,24 @@ async def transition_phase_execution(
 
     # Import paresseux : évite tout couplage circulaire au chargement du
     # paquet (tables n'importe que sqlalchemy + base).
+    # UPDATE via session.execute => CursorResult au runtime (rowcount
+    # disponible) — même motif typé que `services.agent_tasks` / `run_driver`.
+    from typing import Any, cast
+
+    from sqlalchemy.engine import CursorResult
+
     from app.models.tables import PhaseExecution
 
-    result = await session.execute(
-        update(PhaseExecution)
-        .where(
-            PhaseExecution.id == run_id,
-            PhaseExecution.status.in_([s.value for s in sources]),
-        )
-        .values(status=tgt.value)
+    result = cast(
+        "CursorResult[Any]",
+        await session.execute(
+            update(PhaseExecution)
+            .where(
+                PhaseExecution.id == run_id,
+                PhaseExecution.status.in_([s.value for s in sources]),
+            )
+            .values(status=tgt.value)
+        ),
     )
     return result.rowcount == 1
 

@@ -9,6 +9,7 @@ import asyncio
 import logging
 import os
 import signal
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -136,7 +137,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # chaque PhaseRunner de production vérifie l'autorité avant
     # persistance/enqueue (S5, §7.4).
 
-    async def _audit_lock_event(event: str, engagement_id, epoch: int) -> None:
+    async def _audit_lock_event(event: str, engagement_id: uuid.UUID, epoch: int) -> None:
         try:
             async with sessionmaker() as session:
                 await append_audit(

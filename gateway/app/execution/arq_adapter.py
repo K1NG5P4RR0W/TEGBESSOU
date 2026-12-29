@@ -21,7 +21,7 @@ import uuid
 from typing import Any
 
 from arq import create_pool
-from arq.connections import RedisSettings
+from arq.connections import ArqRedis, RedisSettings
 from arq.jobs import Job, JobStatus
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
@@ -102,11 +102,11 @@ class ArqAdapter(ExecutionAdapter):
         default_agent_task_timeout: float = 300.0,
     ) -> None:
         self._redis_settings = redis_settings or RedisSettings.from_dsn(settings.redis_url)
-        self._pool = None
+        self._pool: ArqRedis | None = None
         self._default_job_timeout = default_job_timeout
         self._default_agent_task_timeout = default_agent_task_timeout
 
-    async def _get_pool(self):
+    async def _get_pool(self) -> ArqRedis:
         if self._pool is None:
             try:
                 self._pool = await create_pool(self._redis_settings)
@@ -116,7 +116,12 @@ class ArqAdapter(ExecutionAdapter):
 
     async def _get_redis(self) -> Redis:
         pool = await self._get_pool()
-        return getattr(pool, "redis", pool)
+        # arq 0.28 : `ArqRedis` (sous-classe de `redis.asyncio.Redis`) n'expose
+        # pas d'attribut `.redis` — le getattr défensif renvoie alors le pool
+        # lui-même. L'annotation locale préserve le typage strict sans changer
+        # le comportement au runtime.
+        redis_client: Redis = getattr(pool, "redis", pool)
+        return redis_client
 
     # --- JobSpec (outils) ---
 
@@ -340,5 +345,8 @@ class ArqAdapter(ExecutionAdapter):
         """Supprime un AgentContext de Redis."""
         redis = await self._get_redis()
         key = _agent_context_key(context_ref)
-        result = await redis.delete(key)
-        return result > 0
+        # DEL Redis retourne le nombre de clés supprimées (int au runtime) ;
+        # l'annotation explicite préserve le typage strict (redis-py type
+        # la réponse en `ResponseT`).
+        deleted: int = await redis.delete(key)
+        return deleted > 0

@@ -33,6 +33,9 @@ dev = [
     "httpx>=0.27",
     "pgserver>=0.1",
     "fakeredis[lua]>=2.23",
+    # Stubs mypy pour `import yaml` (utilisé directement par app.agents.loader
+    # et app.execution.workflow_engine) — requis par `strict = true`.
+    "types-pyyaml>=6.0",
 ]
 
 [tool.uv]

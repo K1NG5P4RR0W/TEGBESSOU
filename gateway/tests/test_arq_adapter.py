@@ -57,7 +57,9 @@ def valid_agent_task() -> AgentTask:
 
 # --- Tests enqueue JobSpec ---
 
-async def test_enqueue_job_spec_returns_uuid(arq_adapter: ArqAdapter, valid_job_spec: JobSpec) -> None:
+async def test_enqueue_job_spec_returns_uuid(
+    arq_adapter: ArqAdapter, valid_job_spec: JobSpec
+) -> None:
     mock_pool = arq_adapter._pool
     mock_pool.enqueue_job = AsyncMock()
 
@@ -66,7 +68,9 @@ async def test_enqueue_job_spec_returns_uuid(arq_adapter: ArqAdapter, valid_job_
     mock_pool.enqueue_job.assert_awaited_once()
 
 
-async def test_enqueue_job_spec_invalid_timeout(arq_adapter: ArqAdapter, valid_job_spec: JobSpec) -> None:
+async def test_enqueue_job_spec_invalid_timeout(
+    arq_adapter: ArqAdapter, valid_job_spec: JobSpec
+) -> None:
     invalid_spec = JobSpec(
         module=valid_job_spec.module,
         tool=valid_job_spec.tool,
@@ -106,7 +110,6 @@ async def test_enqueue_job_spec_unhealthy(arq_adapter: ArqAdapter, valid_job_spe
 # --- Tests get_result JobSpec ---
 
 async def test_get_result_job_spec_done(arq_adapter: ArqAdapter, valid_job_spec: JobSpec) -> None:
-    mock_pool = arq_adapter._pool
     job_id = uuid.uuid4()
 
     mock_job = AsyncMock()
@@ -182,7 +185,9 @@ async def test_cancel_job_spec_done(arq_adapter: ArqAdapter) -> None:
 
 # --- Tests AgentTask ---
 
-async def test_enqueue_agent_task_success(arq_adapter: ArqAdapter, valid_agent_task: AgentTask) -> None:
+async def test_enqueue_agent_task_success(
+    arq_adapter: ArqAdapter, valid_agent_task: AgentTask
+) -> None:
     mock_pool = arq_adapter._pool
     mock_pool.enqueue_job = AsyncMock()
 
@@ -196,7 +201,9 @@ async def test_enqueue_agent_task_success(arq_adapter: ArqAdapter, valid_agent_t
     mock_pool.enqueue_job.assert_awaited_once()
 
 
-async def test_enqueue_agent_task_context_missing(arq_adapter: ArqAdapter, valid_agent_task: AgentTask) -> None:
+async def test_enqueue_agent_task_context_missing(
+    arq_adapter: ArqAdapter, valid_agent_task: AgentTask
+) -> None:
     mock_redis = AsyncMock()
     mock_redis.exists = AsyncMock(return_value=0)
 
@@ -205,7 +212,9 @@ async def test_enqueue_agent_task_context_missing(arq_adapter: ArqAdapter, valid
             await arq_adapter.enqueue_agent_task(valid_agent_task)
 
 
-async def test_get_agent_result_success(arq_adapter: ArqAdapter, valid_agent_task: AgentTask) -> None:
+async def test_get_agent_result_success(
+    arq_adapter: ArqAdapter, valid_agent_task: AgentTask
+) -> None:
     task_id = valid_agent_task.id
     mock_job = AsyncMock()
     mock_result = AgentResult(
