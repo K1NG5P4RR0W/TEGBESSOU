@@ -62,8 +62,19 @@ LIFECYCLE = REPO / "gateway" / "tests" / "b5237_lifecycle.py"
 DYNAMIC = REPO / "egress-gateway" / "dynamic"
 FRAGMENT = "/etc/dnsmasq.d/egress.conf"
 MARKER = DYNAMIC / ".activation-ok"
-EGRESS_CONTAINER = "tegbessou-egress-gateway-1"
+# M2 portabilité : plus de nom de conteneur codé en dur — résolu via compose
+# (egress_container_id(), même patron que runtime_dns_b5236.py /
+# runtime_egress_b5219.py). API_BASE reste le port hôte publié du service
+# gateway (127.0.0.1:8001, docker-compose.yml) — ce harnais pilote l'API
+# HTTP réelle depuis l'hôte et n'est pas câblé au workflow CI.
 API_BASE = "http://127.0.0.1:8001"
+
+
+def egress_container_id() -> str:
+    """Identifiant du conteneur sas résolu via compose (quel que soit le
+    nom de projet compose : `-p`, COMPOSE_PROJECT_NAME)."""
+    out = compose("ps", "-q", "egress-gateway", timeout=30)
+    return (out.stdout or "").strip().splitlines()[-1] if (out.stdout or "").strip() else ""
 
 # Engagements du driver (uuid5 déterministes — identiques à e2e_b5219_driver).
 _NS = uuid.UUID("52195219-5219-4521-8521-952195219521")
@@ -200,7 +211,7 @@ def fragment_server_lines() -> list[str]:
 
 def egress_runtime_env() -> dict[str, str]:
     proc = subprocess.run(
-        ["docker", "inspect", "-f", "{{json .Config.Env}}", EGRESS_CONTAINER],
+        ["docker", "inspect", "-f", "{{json .Config.Env}}", egress_container_id()],
         cwd=REPO, capture_output=True, text=True, timeout=30, check=False,
     )
     try:

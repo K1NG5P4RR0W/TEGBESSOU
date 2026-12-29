@@ -60,6 +60,54 @@ Deux filets contre ça :
    docker compose exec worker sh -c "grep -c ' 00000000 ' /proc/net/route" # doit être 1
    ```
 
+## Provisionnement de l'environnement de test runtime Egress (M2)
+
+Les harnais runtime (`runtime_egress_b5219.py`, `runtime_dns_b5236.py`)
+exigent un environnement **entièrement provisionné**. Sans cela, en
+environnement propre (runner CI jetable, volumes locaux neufs), le harnais
+échoue en cascade : schéma PostgreSQL absent (erreur SQLAlchemy `f405` sur
+`users` dans le driver) et clé privée Ed25519 générée avec le UID de
+l'hôte/runner, non lisible par `appuser` (UID 1000) du conteneur gateway
+(`PermissionError /run/egress-keys/egress-policy.key`). Les démonstrations
+B5 réussies dépendaient d'un état local préexistant (volume pgdata déjà
+migré, UID hôte == appuser) — le script suivant supprime cette dépendance.
+
+Provisionnement : `gateway/scripts/provision_egress_runtime.sh` (idempotent,
+fail-closed — chaque prérequis est vérifié **dans les conteneurs réels**) :
+
+```bash
+# 1. Clés Ed25519 éphémères — AVANT l'up : le watcher du sas charge la clé
+#    publique au démarrage (entrypoint.sh, pid critique).
+bash gateway/scripts/provision_egress_runtime.sh keys
+
+# 2. Stack complète (profil test) + attente de readiness (cf. egress-ci.yml)
+EGRESS_DYNAMIC=1 EGRESS_WATCHER_ENABLED=1 EGRESS_DNS_UPSTREAM=127.0.0.11 \
+EGRESS_ENVIRONMENT=test EGRESS_DNS_REBIND_OK=target.test,other.test \
+  docker compose --profile egress-test up -d --build
+
+# 3. Provisionnement : permissions des clés (propriétaire exact = appuser,
+#    600 — jamais élargi), dynamic/ accessible (gateway + hôte), migrations
+#    alembic, premier utilisateur, vérifications fail-closed dans les
+#    conteneurs.
+bash gateway/scripts/provision_egress_runtime.sh env
+
+# 4. Harnais (60 vérifications, rapport JUnit) puis DoH/DoT (réutilise
+#    l'engagement ENG_A créé par le setup de b5219).
+python3 gateway/tests/runtime_egress_b5219.py --junit artifacts/runtime-junit.xml
+python3 gateway/tests/runtime_dns_b5236.py
+```
+
+La même procédure est exécutée par le job `egress-runtime-docker` du
+workflow `egress-ci` — procédures locales et CI identiques (M2, portabilité).
+
+Invariants de sécurité : la clé privée reste **600** avec pour propriétaire
+exact `appuser` (UID résolu depuis l'image — jamais world-readable, jamais
+de clé dans `dynamic/`) ; `dynamic/` ne contient que des **politiques
+signées publiques** (a+rwX, mécanisme éprouvé du commit d004dcf) ; les
+identifiants du premier utilisateur sont des **credentials de test
+éphémères** (générés si absents, jamais commités, base de test jetable
+uniquement).
+
 ## Fournir la politique (allowlist)
 
 Un fichier par politique, un nom d'hôte par ligne, `#` pour commentaire.

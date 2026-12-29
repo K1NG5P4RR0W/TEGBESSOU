@@ -104,12 +104,10 @@ jobs:
       - name: Clés Ed25519 ÉPHÉMÈRES de test (runner jetable, jamais commitées)
         run: |
           set -euo pipefail
-          mkdir -p egress-gateway/keys artifacts
-          if [ ! -f egress-gateway/keys/egress-policy.key ]; then
-            openssl genpkey -algorithm ED25519 -out egress-gateway/keys/egress-policy.key
-            openssl pkey -in egress-gateway/keys/egress-policy.key -pubout \
-              -out egress-gateway/keys/egress-policy.pub
-          fi
+          mkdir -p artifacts
+          # M2 : génération centralisée dans le script de provisionnement
+          # (idempotent) — même procédure qu'en local (harmonisation).
+          bash gateway/scripts/provision_egress_runtime.sh keys
           test -s egress-gateway/keys/egress-policy.pub
       - name: Démarrer la stack complète (images compose, profil egress-test)
         run: |
@@ -127,13 +125,21 @@ jobs:
           echo "stack non prête après 600 s" >&2
           docker compose ps >&2 || true
           exit 1
+      - name: Provisionnement runtime Egress (M2 — clés appuser, migrations, utilisateur)
+        run: |
+          set -euo pipefail
+          # M2 — causes racines des échecs en environnement propre :
+          # (1) schéma PostgreSQL jamais migré (table `users` absente —
+          # SQLAlchemy f405 du driver) ; (2) clé privée Ed25519 générée avec
+          # le UID du runner, illisible par appuser (UID 1000) du conteneur
+          # gateway (PermissionError /run/egress-keys/egress-policy.key).
+          # Le script est idempotent et vérifie fail-closed chaque prérequis
+          # du harnais (clé lisible DANS le conteneur, dynamic/ inscriptible,
+          # users peuplée). Remplace l'ancien chmod dynamic/ inline.
+          bash gateway/scripts/provision_egress_runtime.sh env
       - name: Harnais runtime B5.2.1.9 adapté B5.2.5.1 (rapports JUnit + log)
         run: |
           set -euo pipefail
-          # Le volume dynamic/ est créé root par compose : rendre le
-          # répertoire inscriptible par le harnais hôte (runner jetable).
-          sudo mkdir -p egress-gateway/dynamic
-          sudo chmod -R a+rwX egress-gateway/dynamic
           python3 gateway/tests/runtime_egress_b5219.py \
             --junit artifacts/runtime-junit.xml 2>&1 | tee artifacts/runtime-b5219.log
       # B5.2.5.4 : frontière DoH/DoT (DoT bloqué, DoH selon SNI, DoH-wire

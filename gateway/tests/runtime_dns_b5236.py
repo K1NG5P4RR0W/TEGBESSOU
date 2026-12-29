@@ -85,8 +85,17 @@ DENYLOG = "/var/log/egress/deny.log"
 HTTPDENYLOG = "/var/log/egress/http-deny.log"
 ENG_A = "907a1cfa-1fa5-5a65-ae08-a090385c3dc1"
 MARKER = DYNAMIC / ".activation-ok"
-EGRESS_CONTAINER = "tegbessou-egress-gateway-1"
-TARGET_CONTAINER = "tegbessou-egress-test-target-1"
+
+
+def egress_container_id() -> str:
+    """Identifiant du conteneur sas résolu via compose (M2 portabilité).
+
+    Aucun nom de conteneur codé en dur : le harnais doit fonctionner quel
+    que soit le nom de projet compose (`-p`, COMPOSE_PROJECT_NAME) — même
+    patron que `container_pid()`/`worker_ps()` de runtime_egress_b5219.py.
+    """
+    out = compose("ps", "-q", "egress-gateway", timeout=30)
+    return (out.stdout or "").strip().splitlines()[-1] if (out.stdout or "").strip() else ""
 
 EXPECTED_EGRESS_ENV = {
     "EGRESS_DYNAMIC": "1",
@@ -270,8 +279,9 @@ def log_grep_count(pattern: str, path: str) -> int:
 
 
 def egress_runtime_env() -> dict[str, str]:
+    cid = egress_container_id()
     proc = subprocess.run(
-        ["docker", "inspect", "-f", "{{json .Config.Env}}", EGRESS_CONTAINER],
+        ["docker", "inspect", "-f", "{{json .Config.Env}}", cid],
         cwd=REPO, capture_output=True, text=True, timeout=30, check=False,
     )
     try:
@@ -290,7 +300,7 @@ def wait_healthy(timeout: float = 120.0) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
         proc = subprocess.run(
-            ["docker", "inspect", "-f", "{{.State.Health.Status}}", EGRESS_CONTAINER],
+            ["docker", "inspect", "-f", "{{.State.Health.Status}}", egress_container_id()],
             cwd=REPO, capture_output=True, text=True, timeout=30, check=False,
         )
         if (proc.stdout or "").strip() == "healthy":

@@ -247,10 +247,17 @@ def write_junit(path_str: str) -> None:
 
 
 def worker_ps() -> str:
-    out = subprocess.run(
-        ["docker", "top", "tegbessou-worker-1"], capture_output=True, text=True, timeout=30, check=False
+    # Identifiant résolu via compose (pas de nom de conteneur codé en dur) :
+    # le harnais doit fonctionner quel que soit le nom de projet compose
+    # (`-p`, COMPOSE_PROJECT_NAME) — portabilité M2.
+    out = compose("ps", "-q", "worker", timeout=30)
+    cid = (out.stdout or "").strip().splitlines()[-1] if (out.stdout or "").strip() else ""
+    if not cid:
+        return ""
+    top = subprocess.run(
+        ["docker", "top", cid], capture_output=True, text=True, timeout=30, check=False
     )
-    return out.stdout or ""
+    return top.stdout or ""
 
 
 def main() -> int:
@@ -263,6 +270,27 @@ def main() -> int:
     compose("cp", "gateway/tests/e2e_b5219_driver.py", "gateway:/tmp/driver.py")
     out = driver("setup")
     record("setup engagements A/B + agents + module M2", "RESULTAT:OK setup" in out.stdout, out.stdout.strip().splitlines()[-1] if out.stdout else out.stderr[-200:])
+
+    # M2 — garde de cause primaire : si le setup échoue (provisionnement PG
+    # absent : schéma non migré / utilisateur manquant, ou clé illisible),
+    # les 59 vérifications suivantes échoueraient en cascade sans valeur
+    # diagnostique. Arrêt explicite avec la cause et la correction attendu.
+    if "RESULTAT:OK setup" not in out.stdout:
+        print(
+            "\n[ABORT] Setup du driver échoué — cause PRIMAIRE (provisionnement),\n"
+            "        pas une défaillance Egress. Vérifier la sortie du driver ci-dessus,\n"
+            "        puis : bash gateway/scripts/provision_egress_runtime.sh keys\n"
+            "        (avant l'up) et … env (après la stack démarrée) — la correction\n"
+            "        attendue est le provisionnement complet, pas un contournement.\n",
+            file=sys.stderr,
+        )
+        failed = [r for r in RESULTS if not r[1]]
+        if junit_path:
+            write_junit(junit_path)
+        print(f"\n== BILAN : {len(RESULTS) - len(failed)}/{len(RESULTS)} vérifications (arrêt anticipé) ==")
+        for name, _ok, detail in failed:
+            print(f"  ÉCHEC : {name} {detail}")
+        return 1
 
     # État propre : repartir de maps vides (deny) et d'aucune politique résiduelle des runs précédents.
     for eng in (ENG_A, ENG_B):
