@@ -524,6 +524,27 @@ def main() -> int:
             sleeper.communicate(timeout=30)
         except Exception:
             pass
+        # M2 — passation propre au harnais suivant (b5236) : `sleeper.kill()`
+        # ne tue que le client hôte `docker compose exec` ; le processus
+        # driver DANS le conteneur gateway peut survivre (comportement
+        # Docker exec non déterministe) et son watchdog renouvelle alors le
+        # bail d'ENG_A pendant toute la fenêtre sleep+35 s — le hold de
+        # b5236 pouvait être refusé « verrou indisponible » (CI run
+        # 52727674256 : hold 15 s après le kill, 9/10). Le processus
+        # conteneur est tué ici, immédiatement (classe de caractères
+        # `enqueue[-]sleep` : le motif ne s'auto-atteche pas dans la cmdline
+        # du shell) — le watchdog cesse alors de renouveler. L'attente de
+        # libération du bail est faite PLUS BAS, après le redémarrage de
+        # Redis : le TTL du bail est gelé pendant la panne (Redis stoppé),
+        # il ne peut expire que Redis de nouveau opérationnel.
+        compose(
+            "exec", "-T", "gateway", "sh", "-c",
+            "for p in /proc/[0-9]*/cmdline; do "
+            "if grep -q 'enqueue[-]sleep' \"$p\" 2>/dev/null; then "
+            "pid=${p#/proc/}; pid=${pid%/cmdline}; kill -9 \"$pid\" 2>/dev/null; "
+            "fi; done; true",
+            timeout=30,
+        )
         pid_after_loss = container_pid("worker")
         record(
             "Worker SURVIT à la perte Redis (même PID conteneur, aucun redémarrage)",
@@ -533,6 +554,23 @@ def main() -> int:
         compose("up", "-d", "redis", timeout=180)
         worker_up = wait_worker_up(timeout=120)
         record("Worker répond après rétablissement Redis (sans redémarrage manuel)", worker_up)
+        # M2 — attente de la libération NATURELLE du bail d'ENG_A (expiration
+        # TTL ≤ lease après la mort du watchdog, Redis operationnel) : la
+        # clé de verrou n'est JAMAIS supprimée de force (invariant
+        # fencing/DEC-010). `lock-attempt` acquire+release immédiat : vérifie
+        # ET laisse le verrou libre pour le harnais suivant.
+        for _ in range(30):
+            out = driver("lock-attempt", ENG_A, timeout=30)
+            if "RESULTAT:OK lock-attempt" in out.stdout:
+                break
+            time.sleep(1)
+        else:
+            print(
+                "[WARN] bail ENG_A non libéré après 30 s (Redis opérationnel) "
+                "— processus driver orphelin possible dans le conteneur "
+                "gateway ; b5236 pourrait être refusé « verrou indisponible ».",
+                file=sys.stderr,
+            )
         pid_final = container_pid("worker")
         record("PID conteneur worker toujours inchangé", pid_final == pid_before and bool(pid_before), f"before={pid_before} after={pid_final}")
         out = driver("enqueue-echo", timeout=120)
