@@ -118,7 +118,15 @@ class TestPolicyToMapGeneration:
         conf = _read(_EGRESS / "dnsmasq-dynamic.conf")
         assert "no-resolv" in conf
         assert not re.search(r"^server=", conf, re.MULTILINE)
-        assert "port=5353" in conf
+        # S6-DNS-REMEDIATION (DEC-014) : le filtre de réponse DNS occupe le port
+        # DNAT du worker (5353, UDP+TCP) et y applique l'autorisation par saut
+        # CNAME. dnsmasq est confiné à la boucle locale sur un port interne
+        # (5354), joignable uniquement par le filtre : il n'est plus directement
+        # exposé au réseau worker (renforcement — le worker n'atteint le DNS que
+        # via le filtre). Le contrat « aucun résolveur par défaut » est préservé.
+        assert "listen-address=127.0.0.1" in conf
+        assert "port=5354" in conf
+        assert "port=5353" not in conf
 
 
 class TestNoProviderBlocklistOrTermination:

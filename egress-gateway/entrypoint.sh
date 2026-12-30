@@ -121,6 +121,32 @@ mkdir -p /etc/dnsmasq.d
 ) &
 DNSMASQ_PID=$!
 
+# Filtre de réponse DNS (S6-DNS-REMEDIATION, DEC-014) : en mode dynamique
+# uniquement, il s'interpose entre le worker (nftables redirige :53 -> :5353)
+# et dnsmasq (port interne 5354). Il applique l'autorisation par saut CNAME —
+# chaque cible CNAME d'une réponse doit être dans A ∪ B du fragment — de façon
+# fail-closed : cible non autorisée, réponse malformée/incomplète sans TC, ou
+# dnsmasq injoignable => REFUSED (jamais d'autorisation implicite, jamais de
+# fuite). dnsmasq conserve tout son rôle résolveur ; le filtre ne met jamais
+# une réponse en cache (pas de contournement de révocation) et recharge le
+# fragment par sondage de mtime (réécrit atomiquement par le watcher).
+FILTER_PID=""
+if [ "${_EGRESS_DYNAMIC}" = "1" ]; then
+    (
+        while true; do
+            python3 -m app.security.egress_dns_filter \
+                --listen-host 0.0.0.0 --listen-port 5353 \
+                --dnsmasq-host 127.0.0.1 --dnsmasq-port 5354 \
+                --fragment /etc/dnsmasq.d/egress.conf \
+                --conf /etc/egress/dnsmasq-dynamic.conf \
+                --reload-interval 0.5 || true
+            echo "[egress-gateway] filtre DNS arrêté, redémarrage." >&2
+            sleep 0.2
+        done
+    ) &
+    FILTER_PID=$!
+fi
+
 # Watcher Egress (B5.2.1.4/.8) : lecture seule sur le volume dynamique,
 # écriture des maps dans /etc/nginx/generated (consommées par nginx).
 WATCHER_PID=""
@@ -143,14 +169,17 @@ ULOGD_PID=$!
 tail -F /var/log/egress/deny.log /var/log/egress/http-deny.log /var/log/egress/tls-egress.log 2>/dev/null &
 TAIL_PID=$!
 
-trap 'kill -TERM $DNSMASQ_PID $NGINX_PID $ULOGD_PID $TAIL_PID $WATCHER_PID 2>/dev/null || true' TERM INT
+trap 'kill -TERM $DNSMASQ_PID $FILTER_PID $NGINX_PID $ULOGD_PID $TAIL_PID $WATCHER_PID 2>/dev/null || true' TERM INT
 
 _CRITICAL="$DNSMASQ_PID $NGINX_PID $ULOGD_PID"
 if [ -n "$WATCHER_PID" ]; then
     _CRITICAL="$_CRITICAL $WATCHER_PID"
 fi
+if [ -n "$FILTER_PID" ]; then
+    _CRITICAL="$_CRITICAL $FILTER_PID"
+fi
 # shellcheck disable=SC2086
 wait -n $_CRITICAL
 echo "[egress-gateway] un service critique s'est arrêté, extinction." >&2
-kill -TERM $DNSMASQ_PID $NGINX_PID $ULOGD_PID $TAIL_PID $WATCHER_PID 2>/dev/null || true
+kill -TERM $DNSMASQ_PID $FILTER_PID $NGINX_PID $ULOGD_PID $TAIL_PID $WATCHER_PID 2>/dev/null || true
 wait

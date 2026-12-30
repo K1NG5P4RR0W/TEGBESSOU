@@ -26,6 +26,10 @@ COPY gateway/app/__init__.py /opt/egress-watcher/app/__init__.py
 COPY gateway/app/security/__init__.py /opt/egress-watcher/app/security/__init__.py
 COPY gateway/app/security/egress_policy.py /opt/egress-watcher/app/security/egress_policy.py
 COPY gateway/app/security/egress_watcher.py /opt/egress-watcher/app/security/egress_watcher.py
+# Filtre de réponse DNS (DEC-014 / S6-DNS-REMEDIATION) : autorisation par saut
+# CNAME devant dnsmasq en mode dynamique. Stdlib seule (struct/socket/threading),
+# aucune dépendance supplémentaire dans le sas.
+COPY gateway/app/security/egress_dns_filter.py /opt/egress-watcher/app/security/egress_dns_filter.py
 ENV PYTHONPATH=/opt/egress-watcher
 RUN chmod +x /usr/local/bin/entrypoint.sh
 
