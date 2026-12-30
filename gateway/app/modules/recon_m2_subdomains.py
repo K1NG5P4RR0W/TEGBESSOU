@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -45,6 +46,8 @@ from app.wrappers.github_leaks import GitHubSubdomainsWrapper
 from app.wrappers.puredns import PurednsResolverWrapper, PurednsWrapper
 from app.wrappers.subdominator import SubdominatorWrapper
 from app.wrappers.subfinder import SubfinderWrapper
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,7 +212,7 @@ class SubdomainModule:
                 raise
             except Exception as e:
                 # Logger l'erreur mais continuer avec les autres outils
-                print(f"[M2] Erreur outil {tool_name}: {e}")
+                logger.warning("[M2] Erreur outil %s: %s", tool_name, e)
 
         # Si mode actif autorisé, exécuter les opérations actives
         if not passive_only:
@@ -449,7 +452,7 @@ class SubdomainModule:
                                 "metadata": {**item.metadata, "discovery_mode": "active_bruteforce"}
                             })
             except Exception as e:
-                print(f"[M2] Erreur brute-force amass: {e}")
+                logger.warning("[M2] Erreur brute-force amass: %s", e)
 
         # 2. Brute-force DNS avec puredns
         try:
@@ -481,28 +484,28 @@ class SubdomainModule:
                 job_id = await self.adapter.enqueue(job_spec)
                 timeout_s = config.get("tool_timeout", 300.0)
                 result = await self.adapter.get_result(job_id, timeout_seconds=timeout_s)
-            if result.status == "done":
-                puredns_wrapper = PurednsWrapper(
-                    timeout=puredns_config.get("timeout", 300),
-                    resolvers=puredns_config.get("resolvers"),
-                    rate_limit=puredns_config.get("rate_limit", 1000),
-                    wordlist=wordlist,
-                )
-                wrapper_result = puredns_wrapper.parse(result.stdout, target)
-                for item in wrapper_result.items:
-                    fqdn = item.value.strip().lower()
-                    if (
-                        fqdn.endswith("." + target.strip().lower())
-                        or fqdn == target.strip().lower()
-                    ):
-                        active_assets.append({
-                            "kind": item.kind,
-                            "value": fqdn,
-                            "source": "puredns-bruteforce",
-                            "metadata": {**item.metadata, "discovery_mode": "active_bruteforce"}
-                        })
+                if result.status == "done":
+                    puredns_wrapper = PurednsWrapper(
+                        timeout=puredns_config.get("timeout", 300),
+                        resolvers=puredns_config.get("resolvers"),
+                        rate_limit=puredns_config.get("rate_limit", 1000),
+                        wordlist=wordlist,
+                    )
+                    wrapper_result = puredns_wrapper.parse(result.stdout, target)
+                    for item in wrapper_result.items:
+                        fqdn = item.value.strip().lower()
+                        if (
+                            fqdn.endswith("." + target.strip().lower())
+                            or fqdn == target.strip().lower()
+                        ):
+                            active_assets.append({
+                                "kind": item.kind,
+                                "value": fqdn,
+                                "source": "puredns-bruteforce",
+                                "metadata": {**item.metadata, "discovery_mode": "active_bruteforce"}
+                            })
         except Exception as e:
-            print(f"[M2] Erreur brute-force puredns: {e}")
+            logger.warning("[M2] Erreur brute-force puredns: %s", e)
 
         # 3. Permutations avec alterx
         try:
@@ -552,7 +555,7 @@ class SubdomainModule:
                             "metadata": {**item.metadata, "discovery_mode": "active_permutation"}
                         })
         except Exception as e:
-            print(f"[M2] Erreur permutations alterx: {e}")
+            logger.warning("[M2] Erreur permutations alterx: %s", e)
 
         # 4. Résolution DNS des nouveaux sous-domaines découverts
         if active_assets:

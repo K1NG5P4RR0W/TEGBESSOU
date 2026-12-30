@@ -1,5 +1,6 @@
 """Tests pour le module M2 - Énumération de sous-domaines."""
 import json
+import logging
 import uuid
 from typing import Any
 from unittest.mock import MagicMock
@@ -362,6 +363,31 @@ class TestM2SubdomainModule:
         # On vérifie juste que ça ne plante pas
         result = await module.run(ENGAGEMENT_ID, SCOPE_RULES, config)
         assert isinstance(result, list)
+
+    @pytest.mark.asyncio
+    async def test_active_enumeration_without_wordlist_skips_puredns_cleanly(self, caplog):
+        """Sans wordlist, le brute-force puredns est saute sans erreur.
+
+        Regression : le bloc de parsing etait hors du garde `if wordlist`,
+        provoquant un NameError masque par le except generique.
+        """
+        adapter = MockAdapter({})
+        module = SubdomainModule(adapter, agent_task_gate=AllowAllGate())
+        permissions = AgentPermissions(
+            egress_targets=["example.com"],
+            allowed_tools=["amass", "puredns", "alterx"],
+        )
+        with caplog.at_level(logging.WARNING, logger="app.modules.recon_m2_subdomains"):
+            await module._run_active_enumeration(
+                engagement_id=ENGAGEMENT_ID,
+                target="example.com",
+                config={"tools": ["amass"]},
+                existing_subdomains=[],
+                scope_rules=SCOPE_RULES,
+                permissions=permissions,
+            )
+        assert "brute-force puredns" not in caplog.text
+        assert not any(job.spec.tool == "puredns" for job in adapter._jobs.values())
 
 
 if __name__ == "__main__":
