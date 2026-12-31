@@ -1058,3 +1058,255 @@ def test_normal_authorized_response_non_regression(authorizer: FragmentAuthorize
     decision = filter_response(resp, authorizer)
     assert decision.forward is True
     assert decision.reason == "ok"
+
+
+# ===========================================================================
+# S6-DNS-CNAME-TRUNCATION-HARDENING — CNAME tronqué (RDLENGTH > octets
+# disponibles), TC=1. Défaut corrigé : « complete=False » ne dispense plus du
+# contrôle DEC-014 — toute cible entièrement décodable est soumise à A ∪ B.
+# ===========================================================================
+
+
+def _truncated_cname(owner: str, rdata: bytes, *, rdlength: int) -> bytes:
+    """Enregistrement CNAME dont le RDLENGTH annoncé dépasse les octets reçus.
+
+    Le message s'arrête après ``rdata`` (troncature au niveau fil) : le RDLENGTH
+    annoncé (``rdlength``) est supérieur aux octets disponibles. C'est la forme
+    exacte du défaut S6-DNS-CNAME-TRUNCATION-HARDENING.
+    """
+    return (
+        encode_name(owner)
+        + struct.pack("!HHIH", TYPE_CNAME, 1, 30, rdlength)
+        + rdata
+    )
+
+
+def test_truncated_cname_forbidden_target_tc_refused(authorizer: FragmentAuthorizer) -> None:
+    # TEST 1 (défaut initial) : CNAME INTERDIT, cible entièrement présente dans
+    # les octets reçus, RDLENGTH annoncé (20) > octets disponibles (14), TC=1.
+    # Avant correctif : TRANSFÉRÉ (complete=False ignoré => contrôle A ∪ B sauté,
+    # raison « ok_tc_preserved »). Attendu DEC-014 : REFUSED.
+    target_enc = encode_name("outside.test")  # 14 octets, cible INTERDITE, entière
+    resp = build_multi_response(
+        "chain-full-bad.test",
+        TYPE_A,
+        answers=[_truncated_cname("chain-full-bad.test", target_enc, rdlength=20)],
+        tc=True,
+    )
+    decision = filter_response(resp, authorizer)
+    assert decision.forward is False
+    assert decision.reason == "cname_target_not_authorized:outside.test"
+    # Preuve d'absence de transfert : la réponse REFUSED construite ne contient
+    # aucune section d'enregistrements (pas de cible, pas d'adresse).
+    refused = build_refused(build_query("chain-full-bad.test"))
+    parsed = parse_response(refused)
+    assert parsed.rcode == 5
+    assert parsed.records == ()
+
+
+def test_truncated_cname_authorized_target_tc_refused_conservative(
+    authorizer: FragmentAuthorizer,
+) -> None:
+    # TEST 2 (stratégie retenue — option conservatrice) : CNAME AUTORISÉ, cible
+    # entièrement présente, RDLENGTH annoncé > octets disponibles, TC=1.
+    # Le RDLENGTH annoncé ne peut jamais correspondre au rdata décodé (le nom
+    # « target.test » fait 12 octets, 20 sont annoncés) : incohérence
+    # structurelle => REFUSED. Observation dnsmasq 2.90/2.91 : une troncature
+    # légitime préserve les enregistrements entiers ou les abandonne — elle ne
+    # produit pas cette forme ; la reprise TCP est préservée pour les
+    # troncatures sans CNAME incohérent (test 7, S-TRUNC runtime).
+    target_enc = encode_name("target.test")  # 12 octets, cible AUTORISÉE, entière
+    resp = build_multi_response(
+        "chain-full-ok.test",
+        TYPE_A,
+        answers=[_truncated_cname("chain-full-ok.test", target_enc, rdlength=20)],
+        tc=True,
+    )
+    decision = filter_response(resp, authorizer)
+    assert decision.forward is False
+    assert decision.reason == "cname_rdlength_exceeds_available"
+
+
+def test_truncated_cname_target_itself_truncated_tc_refused(
+    authorizer: FragmentAuthorizer,
+) -> None:
+    # TEST 3 : CNAME dont la cible est ELLE-MÊME tronquée (coupée en cours de
+    # label) avec TC=1 => la cible n'est pas entièrement décodable => pas
+    # vérifiable => REFUSED (fail-closed, aucune autorisation implicite).
+    target_enc = encode_name("outside.test")
+    cut_target = target_enc[:6]  # « \x07outsi » — label coupé, cible incomplète
+    resp = build_multi_response(
+        "chain-full-bad.test",
+        TYPE_A,
+        answers=[_truncated_cname("chain-full-bad.test", cut_target, rdlength=20)],
+        tc=True,
+    )
+    decision = filter_response(resp, authorizer)
+    assert decision.forward is False
+    assert decision.reason == "cname_target_truncated_unverifiable"
+
+
+def test_truncated_cname_malformed_pointer_tc_refused(authorizer: FragmentAuthorizer) -> None:
+    # TEST 4 : CNAME malformé (pointeur hors limites) + RDLENGTH > disponibles +
+    # TC=1 => REFUSED (malformation structurelle, jamais une troncature légitime).
+    resp = build_multi_response(
+        "chain-full-bad.test",
+        TYPE_A,
+        answers=[_truncated_cname("chain-full-bad.test", b"\xc0\xff", rdlength=20)],
+        tc=True,
+    )
+    decision = filter_response(resp, authorizer)
+    assert decision.forward is False
+    assert decision.reason.startswith("cname_target_malformed")
+
+
+def test_truncated_cname_valid_pointer_target_checked(authorizer: FragmentAuthorizer) -> None:
+    # Lot C : CNAME à cible par POINTEUR de compression, RDLENGTH > disponibles,
+    # TC=1 : la cible (résolue via le pointeur vers la question « target.test »,
+    # autorisée) est décodée et soumise au contrôle — puis refusée pour
+    # incohérence structurelle du RDLENGTH (elle n'est jamais « sautée »).
+    question_enc = encode_name("target.test")  # 12 octets, à l'offset 12
+    rec = (
+        encode_name("target.test")
+        + struct.pack("!HHIH", TYPE_CNAME, 1, 30, 20)
+        + b"\xc0\x0c"  # pointeur vers la question (offset 12) => cible « target.test »
+    )
+    header = struct.pack("!HHHHHH", 0x1234, 0x8180 | 0x0200, 1, 1, 0, 0)
+    resp = header + question_enc + struct.pack("!HH", TYPE_A, 1) + rec
+    decision = filter_response(resp, authorizer)
+    assert decision.forward is False
+    assert decision.reason == "cname_rdlength_exceeds_available"
+
+
+def test_truncated_cname_without_tc_refused(authorizer: FragmentAuthorizer) -> None:
+    # TEST 8 (variante troncature CNAME) : CNAME tronqué SANS TC => malformé =>
+    # REFUSED (la troncature sans TC est refusée avant tout contrôle CNAME).
+    target_enc = encode_name("outside.test")
+    resp = build_multi_response(
+        "chain-full-bad.test",
+        TYPE_A,
+        answers=[_truncated_cname("chain-full-bad.test", target_enc, rdlength=20)],
+        tc=False,
+    )
+    decision = filter_response(resp, authorizer)
+    assert decision.forward is False
+    assert decision.reason == "truncated_without_tc"
+
+
+def test_complete_cname_exact_rdlength_with_tc_unchanged(authorizer: FragmentAuthorizer) -> None:
+    # TEST 5 : CNAME COMPLET avec RDLENGTH exact, cible autorisée, TC positionné
+    # (message pourtant complet) => comportement inchangé : contrôle normal puis
+    # transfert avec TC préservé.
+    resp = build_multi_response(
+        "chain-full-ok.test",
+        TYPE_A,
+        answers=[
+            _raw_record("chain-full-ok.test", TYPE_CNAME, encode_name("target.test")),
+            _raw_record("target.test", TYPE_A, _a_rdata(IP_TARGET)),
+        ],
+        tc=True,
+    )
+    decision = filter_response(resp, authorizer)
+    assert decision.forward is True
+    assert decision.reason == "ok_tc_preserved"
+
+
+@pytest.mark.parametrize("section", ["answers", "authority", "additional"])
+def test_truncated_cname_forbidden_all_sections_refused(
+    authorizer: FragmentAuthorizer, section: str
+) -> None:
+    # TEST 10 (régression DEC-014, toutes sections) : CNAME tronqué à cible
+    # interdite en ANSWER, AUTHORITY et ADDITIONAL => REFUSED (le contrôle est
+    # section-indépendant, y compris pour la forme tronquée).
+    target_enc = encode_name("outside.test")
+    rec = _truncated_cname("chain-full-bad.test", target_enc, rdlength=20)
+    if section == "answers":
+        resp = build_multi_response("chain-full-bad.test", TYPE_A, answers=[rec], tc=True)
+    elif section == "authority":
+        resp = build_multi_response("chain-full-bad.test", TYPE_A, authority=[rec], tc=True)
+    else:
+        resp = build_multi_response("chain-full-bad.test", TYPE_A, additional=[rec], tc=True)
+    decision = filter_response(resp, authorizer)
+    assert decision.forward is False
+    assert decision.reason == "cname_target_not_authorized:outside.test"
+
+
+@pytest.mark.parametrize("rcode", [2, 3, 5])
+def test_truncated_cname_forbidden_negative_rcode_refused(
+    authorizer: FragmentAuthorizer, rcode: int
+) -> None:
+    # TEST 9 (variante troncature) : réponse négative (SERVFAIL/NXDOMAIN/REFUSED)
+    # portant un CNAME tronqué à cible interdite => REFUSED (une réponse négative
+    # n'est JAMAIS une voie de contournement DEC-014, forme tronquée incluse).
+    target_enc = encode_name("outside.test")
+    resp = build_multi_response(
+        "chain-full-bad.test",
+        TYPE_A,
+        answers=[_truncated_cname("chain-full-bad.test", target_enc, rdlength=20)],
+        rcode=rcode,
+        tc=True,
+    )
+    decision = filter_response(resp, authorizer)
+    assert decision.forward is False
+    assert decision.reason == "cname_target_not_authorized:outside.test"
+
+
+def test_truncated_a_record_owner_unauthorized_tc_refused(authorizer: FragmentAuthorizer) -> None:
+    # Lot C : enregistrement A PARTIEL (rdata coupé) dont le propriétaire est hors
+    # A ∪ B, TC=1 => REFUSED (le contrôle de propriétaire s'applique aussi aux
+    # enregistrements partiels).
+    rec = (
+        encode_name("evil.test")
+        + struct.pack("!HHIH", TYPE_A, 1, 30, 4)
+        + b"\x01\x02"  # rdata A coupée (2 octets sur 4)
+    )
+    resp = build_multi_response("target.test", TYPE_A, answers=[rec], tc=True)
+    decision = filter_response(resp, authorizer)
+    assert decision.forward is False
+    assert decision.reason == "address_owner_not_authorized:evil.test"
+
+
+def test_truncated_a_record_authorized_owner_tc_forwarded(authorizer: FragmentAuthorizer) -> None:
+    # Lot C : enregistrement A PARTIEL dont le propriétaire est AUTorisé, TC=1 =>
+    # transfert avec TC préservé (rdata partiel = pas d'adresse utilisable ;
+    # reprise TCP où la réponse complète est re-analysée). Comportement conservé,
+    # documenté (non-régression de la reprise TCP légitime).
+    rec = (
+        encode_name("target.test")
+        + struct.pack("!HHIH", TYPE_A, 1, 30, 4)
+        + b"\x01\x02"  # rdata A coupée (2 octets sur 4)
+    )
+    resp = build_multi_response("target.test", TYPE_A, answers=[rec], tc=True)
+    decision = filter_response(resp, authorizer)
+    assert decision.forward is True
+    assert decision.reason == "ok_tc_preserved"
+
+
+def test_truncated_cname_owner_name_truncated_tc_preserved(authorizer: FragmentAuthorizer) -> None:
+    # Lot C : troncature du NOM PROPRIÉTAIRE d'un CNAME (nom non décodable) :
+    # l'enregistrement n'est pas conservé (aucun contenu visible), TC=1 =>
+    # transfert avec TC préservé (reprise TCP : réponse complète re-analysée) ;
+    # sans TC => REFUSED. Aucune fuite : rien du CNAME n'est décodable.
+    full = build_multi_response(
+        "chain-full-bad.test",
+        TYPE_A,
+        answers=[_raw_record("chain-full-bad.test", TYPE_CNAME, encode_name("outside.test"))],
+        tc=True,
+    )
+    # Layout : header 12 + question 25 + owner 21 + rr_header 10 + rdata 14 = 82.
+    # Coupe à 52 => 15 octets du nom propriétaire (label complet, racine absente)
+    # => nom propriétaire NON décodable => enregistrement écarté, rien de visible.
+    cut = full[: len(full) - 30]  # = full[:52]
+    decision = filter_response(cut, authorizer)
+    assert decision.forward is True
+    assert decision.reason == "ok_tc_preserved"
+    # Même troncature SANS TC => REFUSED (troncature sans TC = malformée).
+    full_no_tc = build_multi_response(
+        "chain-full-bad.test",
+        TYPE_A,
+        answers=[_raw_record("chain-full-bad.test", TYPE_CNAME, encode_name("outside.test"))],
+    )
+    cut_no_tc = full_no_tc[: len(full_no_tc) - 30]
+    decision_no_tc = filter_response(cut_no_tc, authorizer)
+    assert decision_no_tc.forward is False
+    assert decision_no_tc.reason == "truncated_without_tc"

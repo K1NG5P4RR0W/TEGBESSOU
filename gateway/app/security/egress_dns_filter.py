@@ -238,6 +238,14 @@ class DnsRecord:
     du CNAME consomme exactement le RDLENGTH annoncé »). ``complete=False`` si
     le rdata a été coupé par une troncature (données épuisées) — l'enregistrement
     est alors partiel (nom propriétaire lisible, rdata incomplet).
+
+    **Contrôle S6-DNS-CNAME-TRUNCATION-HARDENING** : ``complete=False`` signifie
+    uniquement « le RDLENGTH **annoncé** n'est pas intégralement présent » ; cela
+    **n'implique pas** que la cible d'un CNAME soit indécodable — elle peut être
+    entièrement présente dans les octets reçus. Le consommateur (``filter_response``)
+    doit donc **toujours tenter** le décodage de la cible et le contrôle d'autorisation
+    A ∪ B, quel que soit ``complete`` (invariant DEC-014 : aucune cible identifiable
+    transférée sans vérification).
     """
 
     name: str
@@ -337,6 +345,13 @@ def _parse_records(
     - épuisement des données (``DnsTruncated`` du nom, en-tête ou rdata coupé)
       => ``truncated=True`` (légitime seulement si TC=1 ; l'enregistrement
       partiel est conservé avec ``complete=False``, nom propriétaire lisible).
+
+    Contrôle S6-DNS-CNAME-TRUNCATION-HARDENING : ``complete=False`` qualifie
+    l'exhaustivité du rdata **annoncé**, pas la décodabilité de la cible d'un
+    CNAME (une cible peut être entièrement présente dans les octets reçus alors
+    que le RDLENGTH annoncé dépasse les données). Le décodage de la cible et le
+    contrôle d'autorisation restent la responsabilité du consommateur
+    (``filter_response``), qui ne doit jamais sauter un CNAME partiel.
     """
     records: list[DnsRecord] = []
     truncated = False
@@ -637,17 +652,30 @@ def filter_response(response: bytes, authorizer: FragmentAuthorizer) -> FilterDe
     - réponse **structurellement valide mais tronquée** (``truncated``) :
       légitime **seulement si TC=1** (le client reprend en TCP, où la réponse
       complète est re-analysée) ; troncature **sans** TC => malformée => REFUSED ;
-    - CNAME tronqué par la troncature (rdata coupé, cible non entièrement
-      présente) : si TC, la cible n'est pas revérifiée ici (la reprise TCP le
-      fait intégralement) ; la portion tronquée ne contient pas d'adresse
-      utilisable de la cible.
+    - CNAME tronqué (RDLENGTH annoncé > octets disponibles) — contrôle
+      S6-DNS-CNAME-TRUNCATION-HARDENING : ``complete=False`` ne dispense PAS du
+      contrôle DEC-014. La cible est décodée dans les octets reçus :
+      * cible entièrement décodable et **non autorisée** => REFUSED
+        (``cname_target_not_authorized``) — invariant : aucune cible identifiable
+        transférée sans vérification A ∪ B, même avec TC=1 ;
+      * cible entièrement décodable et **autorisée** => REFUSED
+        (``cname_rdlength_exceeds_available``) — option conservatrice : le
+        RDLENGTH annoncé ne peut jamais correspondre au rdata décodé (incohérence
+        structurelle ; observation dnsmasq 2.90/2.91 : une troncature légitime
+        préserve les enregistrements entiers ou les abandonne — elle ne produit
+        pas un CNAME à RDLENGTH > octets disponibles) ;
+      * cible **elle-même coupée** (non entièrement décodable) => REFUSED
+        (``cname_target_truncated_unverifiable``) — pas vérifiable => refus ;
+      * cible malformée (pointeur hors limites, etc.) => REFUSED
+        (``cname_target_malformed``), même si TC.
 
     Règles (DEC-014), appliquées dans cet ordre :
     1. malformée => REFUSED ;
     2. tronquée sans TC => REFUSED ;
-    3. cibles CNAME (toutes sections, tous RCODE) : non autorisée, malformée,
-       rdata résiduel (décodage ≠ RDLENGTH), ou > ``_MAX_CNAME_PER_RESPONSE``
-       => REFUSED ;
+    3. cibles CNAME (toutes sections, tous RCODE, complets **ou partiels**) :
+       non autorisée, malformée, rdata résiduel (décodage ≠ RDLENGTH), cible
+       tronquée non vérifiable, RDLENGTH > octets disponibles, ou >
+       ``_MAX_CNAME_PER_RESPONSE`` => REFUSED ;
     4. rcode != NOERROR : présence d'A/AAAA => REFUSED (incohérence) ; sinon
        réponse négative sûre (pas d'adresse) => transférée ;
     5. rcode == NOERROR : propriétaire A/AAAA hors A ∪ B => REFUSED
@@ -681,11 +709,39 @@ def filter_response(response: bytes, authorizer: FragmentAuthorizer) -> FilterDe
         if cname_count > _MAX_CNAME_PER_RESPONSE:
             return FilterDecision(False, "cname_chain_too_deep")
         if not record.complete:
-            # CNAME tronqué (rdata coupé) : cible non entièrement présente. TC
-            # est garanti ci-dessus ; la reprise TCP en fera la vérification
-            # complète. La portion tronquée ne porte pas d'adresse utilisable
-            # de la cible => on ne refuse pas ici (préserve la reprise TCP).
-            continue
+            # S6-DNS-CNAME-TRUNCATION-HARDENING : CNAME dont le RDLENGTH annoncé
+            # dépasse les octets disponibles. « complete=False » ne signifie PAS
+            # « cible indécodable » : la cible peut être entièrement présente dans
+            # les octets reçus. Invariant DEC-014 : toute cible identifiable est
+            # soumise au contrôle A ∪ B — le contrôle n'est JAMAIS sauté du seul
+            # fait que le RDLENGTH annoncé dépasse les données (avec TC=1, une
+            # cible interdite entièrement décodable serait sinon transférée sans
+            # vérification — défaut corrigé).
+            # Le décodage est borné par la fin du message : un enregistrement
+            # complet=False est toujours le dernier analysé (les données sont
+            # épuisées dans son rdata), donc read_name ne peut pas déborder sur
+            # un enregistrement suivant (il n'en existe pas).
+            try:
+                target, _end = read_name(response, record.rdata_offset)
+            except DnsMalformed as exc:
+                return FilterDecision(False, f"cname_target_malformed:{exc}")
+            except DnsTruncated:
+                # Cible elle-même coupée par la troncature : pas entièrement
+                # décodable => pas vérifiable => refus (fail-closed).
+                return FilterDecision(False, "cname_target_truncated_unverifiable")
+            except (ValueError, struct.error, IndexError):
+                return FilterDecision(False, "cname_target_unreadable")
+            if not target:
+                return FilterDecision(False, "cname_target_empty")
+            if not authorizer.is_authorized(target):
+                return FilterDecision(False, f"cname_target_not_authorized:{target}")
+            # Cible autorisée mais RDLENGTH annoncé > octets disponibles :
+            # incohérence structurelle (le RDLENGTH ne peut jamais correspondre
+            # au rdata décodé ; observation dnsmasq 2.90/2.91 : la troncature
+            # légitime ne produit pas cette forme). Option conservatrice : refus
+            # — ne jamais interpréter une erreur structurelle comme une
+            # troncature légitime.
+            return FilterDecision(False, "cname_rdlength_exceeds_available")
         # CNAME complet : décoder la cible, vérifier que le décodage consomme
         # EXACTEMENT le RDLENGTH annoncé (Lot B/RV5 : octets résiduels refusés),
         # puis vérifier l'autorisation.

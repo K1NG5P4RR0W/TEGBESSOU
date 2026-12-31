@@ -92,8 +92,15 @@ from app.security.egress_watcher import write_dnsmasq_fragment  # noqa: E402
 
 # Noms ajoutés à la politique baseline pour les démos runtime :
 # - many.test          : réponse > 512 octets => troncature dnsmasq (TC) + reprise TCP ;
-# - neg-cname-bad.test : NXDOMAIN + CNAME hors politique (Lot A en runtime).
-HARDENING_EXTRA_A = ["many.test", "neg-cname-bad.test", "malformed-cname.test"]
+# - neg-cname-bad.test : NXDOMAIN + CNAME hors politique (Lot A en runtime) ;
+# - cname-trunc-bad.test  : CNAME TRONQUÉ (RDLENGTH > octets dispos) cible hors
+#   politique, TC=1 — forme exacte du défaut S6-DNS-CNAME-TRUNCATION-HARDENING.
+HARDENING_EXTRA_A = [
+    "many.test",
+    "neg-cname-bad.test",
+    "malformed-cname.test",
+    "cname-trunc-bad.test",
+]
 MANY_IPS = [f"93.184.200.{i}" for i in range(1, 41)]  # 40 A (~680 octets > 512)
 
 
@@ -156,6 +163,17 @@ class HardeningUpstream(FakeUpstream):
             )
             header = struct.pack("!HHHHHH", qid, 0x8180, 1, 1, 0, 0)
             return header + encode_name(qname) + struct.pack("!HH", qtype, 1) + answers
+        if key == "cname-trunc-bad.test":
+            # CNAME TRONQUÉ — forme exacte du défaut S6-DNS-CNAME-TRUNCATION-
+            # HARDENING : cible « outside.test » (HORS politique) entièrement
+            # encodée dans les octets reçus (14), RDLENGTH annoncé 20 > octets
+            # disponibles, TC=1. Question runtime : dnsmasq relaye-t-il tel quel,
+            # normalise-t-il, ou rejette-t-il ? Le filtre doit de toute façon
+            # garantir qu'aucune cible/adresse hors politique n'atteint le client.
+            target_enc = encode_name("outside.test")
+            answers = encode_name(qname) + struct.pack("!HHIH", 5, 1, 30, 20) + target_enc
+            header = struct.pack("!HHHHHH", qid, 0x8180 | 0x0200, 1, 1, 0, 0)  # TC=1
+            return header + encode_name(qname) + struct.pack("!HH", qtype, 1) + answers
         return super()._build(qid, qname, qtype)
 
 
@@ -202,6 +220,32 @@ def resolve_with_tcp_fallback(port: int, qname: str, qtype: int) -> dict:
         tc = bool(flags & 0x0200)
     tcp = dns_query_tcp(port, qname, qtype, timeout=3.0) if tc else None
     return {"udp": udp, "tc": tc, "tcp": tcp, "final": tcp if tcp is not None else udp}
+
+
+def dns_query_raw(port: int, qname: str, qtype: int, timeout: float = 2.0) -> bytes | None:
+    """Requête UDP brute : retourne le datagramme TEL QUE RECEVU du filtre.
+
+    Contrairement à ``dns_query`` (parseur client strict), n'élève jamais :
+    permet d'observer ce que le filtre remet réellement au client, y compris
+    une réponse dont le parseur client stricte refuserait le décodage.
+    """
+    qid, packet = build_query(qname, qtype)
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(timeout)
+            sock.sendto(packet, ("127.0.0.1", port))
+            data, _ = sock.recvfrom(65535)
+        return data
+    except (OSError, TimeoutError):
+        return None
+
+
+def raw_response_flags(data: bytes | None) -> tuple[int | None, bool]:
+    """Extrait (rcode, TC) d'une réponse brute ; (None, False) si illisible."""
+    if data is None or len(data) < 4:
+        return None, False
+    flags = struct.unpack("!H", data[2:4])[0]
+    return flags & 0x0F, bool(flags & 0x0200)
 
 
 def main() -> int:
@@ -497,6 +541,48 @@ def main() -> int:
             f"[OBS] S-MALFORMEDCNAME : rcode={parsed['rcode'] if parsed else '?'} addresses={leaked} "
             "— le filtre refuse le CNAME malformé/cible hors politique ; aucune adresse "
             "hors politique parvenue au client (robustesse RV5 face à un CNAME invalide)",
+            flush=True,
+        )
+
+        # --- S6-DNS-CNAME-TRUNCATION-HARDENING runtime : CNAME TRONQUÉ ---
+        # Forme exacte du défaut corrigé : cible « outside.test » (hors politique)
+        # entièrement encodée dans les octets reçus, RDLENGTH annoncé (20) > octets
+        # disponibles (14), TC=1. Le faux amont l'envoie à dnsmasq réel ; selon ce
+        # que dnsmasq fait (relais tel quel / normalisation / rejet), le filtre doit
+        # garantir qu'AUCUNE cible CNAME hors politique ni adresse n'atteint le
+        # client. Observation brute de ce que le filtre remet au client
+        # (dns_query_raw). Observations dnsmasq 2.90/2.91 (journal « reply is
+        # truncated ») : dnsmasq NEUTRALISE la forme malformée en amont du filtre
+        # (REFUSED, NXDOMAIN ou réponse vide+TC selon version/état, toujours sans
+        # enregistrement) — la forme tronquée n'atteint pas le filtre dans ces
+        # environnements. Le comportement du FILTRE sur cette forme exacte (refus
+        # DEC-014 de la cible interdite décodable) est donc prouvé au niveau
+        # UNITAIRE (test_truncated_cname_forbidden_target_tc_refused + preuve
+        # avant/après correctif), pas runtime — conformément à la mission (§6 : ne
+        # pas présenter comme preuve runtime ce que dnsmasq normalise/refuse).
+        # Ce scénario runtime demeure la preuve de la PROPRIÉTÉ DE BOUT EN BOUT :
+        # aucune cible/adresse hors politique au client, quel que soit le maillon.
+        # Observé : dnsmasq 2.91 (local) => REFUSED/NXDOMAIN selon son état ;
+        # dnsmasq 2.90 (conteneur) => réponse vide NOERROR+TC. Toujours ZÉRO
+        # enregistrement : la forme malformée n'atteint jamais le client.
+        raw = dns_query_raw(filter_port, "cname-trunc-bad.test", A_RECORD)
+        rcode_trunc, tc_trunc = raw_response_flags(raw)
+        target_leak = raw is not None and encode_name("outside.test") in raw
+        addr_leak = raw is not None and socket.inet_aton(IP_OUTSIDE_A) in raw
+        record(
+            "S-CNAME-TRUNC : CNAME tronqué (RDLENGTH>dispos, TC=1) cible hors politique => aucune cible/adresse hors politique au client",
+            raw is not None and not target_leak and not addr_leak,
+            f"rcode={rcode_trunc} tc={tc_trunc} target_leak={target_leak} addr_leak={addr_leak} raw_len={len(raw) if raw else 0}",
+        )
+        print(
+            f"[OBS] S-CNAME-TRUNC : rcode={rcode_trunc} tc={tc_trunc} "
+            f"target_leak={target_leak} addr_leak={addr_leak} — dnsmasq réel (journal : "
+            "« reply is truncated ») a neutralisé la forme malformée en amont du "
+            "filtre (REFUSED, NXDOMAIN ou réponse vide+TC selon version/état de "
+            "dnsmasq — toujours zéro enregistrement) ; propriété de bout en bout "
+            "tenue : aucune cible ni adresse hors politique au client. Le refus "
+            "DEC-014 du filtre sur cette forme exacte est prouvé au niveau "
+            "unitaire (dnsmasq 2.90/2.91 ne la relaye pas dans ces environnements).",
             flush=True,
         )
 
