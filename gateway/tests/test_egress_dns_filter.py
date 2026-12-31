@@ -20,11 +20,14 @@ from app.security.egress_dns_filter import (
     TYPE_A,
     TYPE_AAAA,
     TYPE_CNAME,
+    TYPE_OPT,
     FilterDecision,
     FragmentAuthorizer,
     build_refused,
+    check_query_response_match,
     encode_name,
     filter_response,
+    parse_query,
     parse_response,
     read_name,
 )
@@ -490,3 +493,337 @@ def test_filter_decision_is_typed() -> None:
     d = FilterDecision(True, "ok")
     assert d.forward is True
     assert d.reason == "ok"
+
+
+# ===========================================================================
+# Helpers — durcissement (Lot A/B/C/D)
+# ===========================================================================
+
+
+def _raw_record(owner: str, rtype: int, rdata: bytes, *, rclass: int = 1, ttl: int = 30) -> bytes:
+    """Enregistrement à classe/rdata explicites (construction de cas malformés)."""
+    return encode_name(owner) + struct.pack("!HHIH", rtype, rclass, ttl, len(rdata)) + rdata
+
+
+def _a_rdata(ip: str) -> bytes:
+    return socket.inet_aton(ip)
+
+
+def build_multi_response(
+    qname: str,
+    qtype: int,
+    *,
+    answers: list[bytes] | None = None,
+    authority: list[bytes] | None = None,
+    additional: list[bytes] | None = None,
+    rcode: int = 0,
+    tc: bool = False,
+    qid: int = 0x1234,
+    qclass: int = 1,
+) -> bytes:
+    """Réponse à sections explicites (answer/authority/additional) et RCODE libre."""
+    answers = answers or []
+    authority = authority or []
+    additional = additional or []
+    flags = 0x8180 | rcode | (0x0200 if tc else 0)
+    header = struct.pack("!HHHHHH", qid, flags, 1, len(answers), len(authority), len(additional))
+    body = encode_name(qname) + struct.pack("!HH", qtype, qclass)
+    body += b"".join(answers) + b"".join(authority) + b"".join(additional)
+    return header + body
+
+
+def _query(
+    qname: str = "target.test",
+    qtype: int = TYPE_A,
+    qclass: int = 1,
+    qid: int = 0x1234,
+    opcode: int = 0,
+    qdcount: int = 1,
+) -> bytes:
+    flags = (opcode << 11) | 0x0100  # QR=0 (requête), RD=1
+    header = struct.pack("!HHHHHH", qid, flags, qdcount, 0, 0, 0)
+    if qdcount == 0:
+        return header
+    return header + encode_name(qname) + struct.pack("!HH", qtype, qclass)
+
+
+# ===========================================================================
+# Lot A — contrôle CNAME indépendant du RCODE (S6-RV1)
+# ===========================================================================
+
+
+@pytest.mark.parametrize("rcode", [2, 3, 5])
+def test_negative_rcode_with_unauthorized_cname_refused(
+    authorizer: FragmentAuthorizer, rcode: int
+) -> None:
+    # SERVFAIL(2)/NXDOMAIN(3)/REFUSED(5) + CNAME hors politique => REFUSED :
+    # une réponse négative n'est JAMAIS une voie de contournement DEC-014.
+    resp = build_multi_response(
+        "chain-full-bad.test",
+        TYPE_A,
+        answers=[_raw_record("chain-full-bad.test", TYPE_CNAME, encode_name("outside.test"))],
+        rcode=rcode,
+    )
+    decision = filter_response(resp, authorizer)
+    assert decision.forward is False
+    assert "cname_target_not_authorized" in decision.reason
+
+
+@pytest.mark.parametrize("rcode", [2, 3, 5])
+def test_negative_rcode_with_authorized_cname_forwarded(
+    authorizer: FragmentAuthorizer, rcode: int
+) -> None:
+    # Réponse négative + CNAME vers cible AUTorisée, sans adresse => transférée.
+    resp = build_multi_response(
+        "chain-full-ok.test",
+        TYPE_A,
+        answers=[_raw_record("chain-full-ok.test", TYPE_CNAME, encode_name("target.test"))],
+        rcode=rcode,
+    )
+    assert filter_response(resp, authorizer).forward is True
+
+
+def test_cname_in_authority_section_unauthorized_refused(authorizer: FragmentAuthorizer) -> None:
+    # CNAME en section AUTHORITY (pas answer) : le contrôle est section-indépendant.
+    resp = build_multi_response(
+        "chain-full-bad.test",
+        TYPE_A,
+        authority=[_raw_record("chain-full-bad.test", TYPE_CNAME, encode_name("outside.test"))],
+    )
+    decision = filter_response(resp, authorizer)
+    assert decision.forward is False
+    assert "cname_target_not_authorized" in decision.reason
+
+
+def test_cname_in_additional_section_unauthorized_refused(authorizer: FragmentAuthorizer) -> None:
+    # CNAME en section ADDITIONAL : le contrôle est section-indépendant.
+    resp = build_multi_response(
+        "chain-full-bad.test",
+        TYPE_A,
+        additional=[_raw_record("chain-full-bad.test", TYPE_CNAME, encode_name("outside.test"))],
+    )
+    decision = filter_response(resp, authorizer)
+    assert decision.forward is False
+    assert "cname_target_not_authorized" in decision.reason
+
+
+def test_negative_rcode_with_address_refused(authorizer: FragmentAuthorizer) -> None:
+    # Réponse négative portant une adresse (incohérence) => REFUSED.
+    resp = build_multi_response(
+        "target.test",
+        TYPE_A,
+        answers=[_raw_record("target.test", TYPE_A, _a_rdata(IP_TARGET))],
+        rcode=3,
+    )
+    decision = filter_response(resp, authorizer)
+    assert decision.forward is False
+    assert "non_noerror_with_addresses" in decision.reason
+
+
+# ===========================================================================
+# Lot B — corrélation requête/réponse (S6-RV2)
+# ===========================================================================
+
+
+def test_correlation_ok_returns_none() -> None:
+    q = _query("target.test", TYPE_A, 1, qid=0x1234)
+    r = build_multi_response("target.test", TYPE_A, qid=0x1234)
+    assert check_query_response_match(q, r) is None
+
+
+def test_correlation_qid_mismatch() -> None:
+    q = _query("target.test", TYPE_A, qid=0x1234)
+    r = build_multi_response("target.test", TYPE_A, qid=0x5678)
+    assert check_query_response_match(q, r) == "qid_mismatch"
+
+
+def test_correlation_question_name_mismatch() -> None:
+    q = _query("target.test", TYPE_A)
+    r = build_multi_response("other.test", TYPE_A)
+    assert check_query_response_match(q, r) == "question_mismatch"
+
+
+def test_correlation_question_type_mismatch() -> None:
+    q = _query("target.test", TYPE_A)
+    r = build_multi_response("target.test", TYPE_AAAA)
+    assert check_query_response_match(q, r) == "question_mismatch"
+
+
+def test_correlation_question_class_mismatch() -> None:
+    q = _query("target.test", TYPE_A, qclass=1)
+    r = build_multi_response("target.test", TYPE_A, qclass=3)
+    assert check_query_response_match(q, r) == "question_mismatch"
+
+
+def test_correlation_missing_qr() -> None:
+    q = _query("target.test", TYPE_A)
+    flags = 0x0100  # QR=0, RD=1, rcode=0 => pas une réponse valide
+    header = struct.pack("!HHHHHH", 0x1234, flags, 1, 0, 0, 0)
+    r = header + encode_name("target.test") + struct.pack("!HH", TYPE_A, 1)
+    assert check_query_response_match(q, r) == "response_missing_qr"
+
+
+def test_correlation_opcode_mismatch() -> None:
+    q = _query("target.test", TYPE_A, opcode=0)
+    flags = 0x8180 | (1 << 11)  # opcode=1 (IQUERY)
+    header = struct.pack("!HHHHHH", 0x1234, flags, 1, 0, 0, 0)
+    r = header + encode_name("target.test") + struct.pack("!HH", TYPE_A, 1)
+    assert check_query_response_match(q, r) == "opcode_mismatch"
+
+
+def test_correlation_query_qdcount_zero_is_parse_error() -> None:
+    q = _query("target.test", TYPE_A, qdcount=0)
+    r = build_multi_response("target.test", TYPE_A)
+    result = check_query_response_match(q, r)
+    assert result is not None and result.startswith("query_parse_error")
+
+
+def test_correlation_response_qdcount_invalid() -> None:
+    q = _query("target.test", TYPE_A)
+    header = struct.pack("!HHHHHH", 0x1234, 0x8180, 0, 0, 0, 0)  # QDCOUNT=0
+    assert check_query_response_match(q, header) == "response_qdcount_invalid:0"
+
+
+def test_parse_query_rejects_qdcount_zero() -> None:
+    with pytest.raises(ValueError):
+        parse_query(_query("target.test", TYPE_A, qdcount=0))
+
+
+def test_connected_udp_socket_rejects_foreign_source() -> None:
+    """Lot B : une socket UDP CONNECTÉE ne délivre que les datagrammes du pair.
+
+    Une source « rogue » (port différent) ne peut pas injecter de réponse dans
+    la socket amont du filtre — vérification de source au niveau noyau, en plus
+    de la corrélation DNS qid/question.
+    """
+    upstream = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    upstream.bind(("127.0.0.1", 0))
+    up_port = upstream.getsockname()[1]
+    rogue = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    rogue.bind(("127.0.0.1", 0))
+    client_side = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    client_side.settimeout(0.5)
+    try:
+        client_side.connect(("127.0.0.1", up_port))  # comme _forward_udp
+        # Une source rogue (port différent) envoie vers la socket connectée.
+        rogue.sendto(b"spoofed", ("127.0.0.1", client_side.getsockname()[1]))
+        with pytest.raises(TimeoutError):
+            client_side.recv(4096)  # le datagramme rogue ne doit PAS être délivré
+        # Un datagramme du pair réel (upstream) est délivré.
+        upstream.sendto(b"real-response", client_side.getsockname())
+        assert client_side.recv(4096) == b"real-response"
+    finally:
+        client_side.close()
+        rogue.close()
+        upstream.close()
+
+
+# ===========================================================================
+# Lot C — durcissement du parseur (S6-RV3)
+# ===========================================================================
+
+
+def test_a_bad_rdlength_refused(authorizer: FragmentAuthorizer) -> None:
+    # RDLENGTH A != 4 => malformé => refus.
+    resp = build_multi_response(
+        "target.test", TYPE_A, answers=[_raw_record("target.test", TYPE_A, b"\x01\x02\x03\x04\x05")]
+    )
+    assert filter_response(resp, authorizer).forward is False
+
+
+def test_aaaa_bad_rdlength_refused(authorizer: FragmentAuthorizer) -> None:
+    resp = build_multi_response(
+        "target.test", TYPE_AAAA, answers=[_raw_record("target.test", TYPE_AAAA, b"\x00" * 15)]
+    )
+    assert filter_response(resp, authorizer).forward is False
+
+
+def test_cname_empty_rdata_refused(authorizer: FragmentAuthorizer) -> None:
+    resp = build_multi_response(
+        "chain-ok.test", TYPE_A, answers=[_raw_record("chain-ok.test", TYPE_CNAME, b"")]
+    )
+    assert filter_response(resp, authorizer).forward is False
+
+
+def test_record_non_in_class_refused(authorizer: FragmentAuthorizer) -> None:
+    # Enregistrement de classe != IN (1), non-OPT => malformé => refus.
+    resp = build_multi_response(
+        "target.test",
+        TYPE_A,
+        answers=[_raw_record("target.test", TYPE_A, _a_rdata(IP_TARGET), rclass=3)],
+    )
+    assert filter_response(resp, authorizer).forward is False
+
+
+def test_opt_record_class_not_enforced(authorizer: FragmentAuthorizer) -> None:
+    # OPT (EDNS0) : le champ classe porte la taille du tampon UDP (pas IN) =>
+    # la contrôle de classe ne s'applique pas ; la réponse autorisée passe.
+    opt = _raw_record("", TYPE_OPT, b"", rclass=512)
+    resp = build_multi_response(
+        "target.test",
+        TYPE_A,
+        answers=[_raw_record("target.test", TYPE_A, _a_rdata(IP_TARGET))],
+        additional=[opt],
+    )
+    assert filter_response(resp, authorizer).forward is True
+
+
+def test_residual_data_refused(authorizer: FragmentAuthorizer) -> None:
+    resp = build_multi_response(
+        "target.test", TYPE_A, answers=[_raw_record("target.test", TYPE_A, _a_rdata(IP_TARGET))]
+    )
+    resp += b"\xde\xad\xbe\xef"  # données résiduelles inattendues
+    assert filter_response(resp, authorizer).forward is False
+
+
+def test_label_too_long_refused(authorizer: FragmentAuthorizer) -> None:
+    owner = "a" * 64 + ".test"  # label > 63
+    resp = build_multi_response(
+        owner, TYPE_A, answers=[_raw_record(owner, TYPE_A, _a_rdata(IP_TARGET))]
+    )
+    assert filter_response(resp, authorizer).forward is False
+
+
+def test_name_too_long_refused(authorizer: FragmentAuthorizer) -> None:
+    owner = ".".join(["b" * 60] * 5) + ".test"  # > 255 octets en format fil
+    resp = build_multi_response(
+        owner, TYPE_A, answers=[_raw_record(owner, TYPE_A, _a_rdata(IP_TARGET))]
+    )
+    assert filter_response(resp, authorizer).forward is False
+
+
+def test_non_ascii_label_refused(authorizer: FragmentAuthorizer) -> None:
+    # Label non-ASCII => encodage strict => refus (pas de caractère de remplacement).
+    qname_enc = encode_name("target.test")
+    rec = (
+        b"\x03\xff\xfe\xfd\x00"
+        + struct.pack("!HHIH", TYPE_A, 1, 30, 4)
+        + socket.inet_aton(IP_TARGET)
+    )
+    header = struct.pack("!HHHHHH", 0x1234, 0x8180, 1, 1, 0, 0)
+    resp = header + qname_enc + struct.pack("!HH", TYPE_A, 1) + rec
+    assert filter_response(resp, authorizer).forward is False
+
+
+def test_pointer_in_question_refused(authorizer: FragmentAuthorizer) -> None:
+    # Question encodée comme pointeur de compression => malformé (RFC 1035 :
+    # la question n'est jamais compressée) => refus.
+    header = struct.pack("!HHHHHH", 0x1234, 0x8180, 1, 0, 0, 0)
+    resp = header + b"\xc0\x0c" + struct.pack("!HH", TYPE_A, 1)
+    assert filter_response(resp, authorizer).forward is False
+
+
+def test_read_name_pointer_loop_raises() -> None:
+    # Pointeur auto-référent => boucle bornée => ValueError.
+    with pytest.raises(ValueError):
+        read_name(b"\xc0\x00", 0)
+
+
+def test_malformed_with_authorized_records_refused(authorizer: FragmentAuthorizer) -> None:
+    # Réponse tronquée (sans TC) contenant un enregistrement A autorisé :
+    # malformée => refus (jamais d'autorisation implicite par enregistrement visible).
+    full = build_multi_response(
+        "target.test", TYPE_A, answers=[_raw_record("target.test", TYPE_A, _a_rdata(IP_TARGET))]
+    )
+    truncated = full[: len(full) - 2]
+    assert filter_response(truncated, authorizer).forward is False

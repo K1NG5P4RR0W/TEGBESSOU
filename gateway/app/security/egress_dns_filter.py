@@ -78,6 +78,10 @@ logger = logging.getLogger("egress.dns_filter")
 TYPE_A = 1
 TYPE_CNAME = 5
 TYPE_AAAA = 28
+TYPE_OPT = 41  # EDNS0 — section additional ; classe = taille tampon UDP (pas IN)
+
+# Classes DNS
+CLASS_IN = 1  # seule classe légitime en réponse ; toute autre => malformé/ambigu
 
 # Rcodes
 RCODE_NOERROR = 0
@@ -88,6 +92,17 @@ FLAG_QR = 0x8000
 FLAG_TC = 0x0200
 FLAG_RD_MASK = 0x0100
 RCODE_MASK = 0x000F
+OPCODE_SHIFT = 11
+OPCODE_MASK = 0x0F
+
+# Limites de nom DNS (RFC 1035) — durcissement Lot C (S6-RV3)
+_MAX_LABEL_LEN = 63  # longueur maximale d'un label
+_MAX_NAME_LEN = 255  # longueur maximale d'un nom en format fil (octets, racine comprise)
+_MAX_POINTER_HOPS = 10  # boucle de compression bornée
+
+# RDLENGTH imposés par type (durcissement Lot C)
+_RDLEN_A = 4
+_RDLEN_AAAA = 16
 
 _MAX_MESSAGE_BYTES = 65535
 _MAX_CNAME_PER_RESPONSE = 64  # garde bornée : au-delà, réponse incohérente => refus
@@ -109,14 +124,22 @@ def encode_name(name: str) -> bytes:
     return out + b"\x00"
 
 
-def read_name(data: bytes, offset: int) -> tuple[str, int]:
-    """Lit un nom DNS (gère la compression / pointeurs) depuis ``offset``.
+def read_name(data: bytes, offset: int, *, allow_pointers: bool = True) -> tuple[str, int]:
+    """Lit un nom DNS depuis ``offset`` (durcissement Lot C / S6-RV3).
 
     Retourne (nom_en_minuscules_sans_point_final, offset_suivant). Lève
-    ``ValueError`` sur nom tronqué ou boucle de compression (=> appelant
-    fail-closed).
+    ``ValueError`` (dont ``UnicodeDecodeError``) sur toute anomalie => appelant
+    fail-closed :
+    - nom/label tronqué, pointeur hors limites ou en boucle (borné
+      ``_MAX_POINTER_HOPS``) ;
+    - label > ``_MAX_LABEL_LEN`` (63) ou nom > ``_MAX_NAME_LEN`` (255 octets
+      en format fil) ;
+    - label non-ASCII (encodage strict : aucun caractère de remplacement) ;
+    - pointeur de compression alors que ``allow_pointers=False`` (section
+      question : un nom de question ne doit JAMAIS être compressé — RFC 1035).
     """
     labels: list[str] = []
+    wire_len = 0  # octets cumulés du nom en format fil (contrôle _MAX_NAME_LEN)
     next_offset = offset
     jumped = False
     pointer_hops = 0
@@ -126,10 +149,15 @@ def read_name(data: bytes, offset: int) -> tuple[str, int]:
         length = data[offset]
         if length == 0:
             offset += 1
+            wire_len += 1
+            if wire_len > _MAX_NAME_LEN:
+                raise ValueError("nom DNS trop long")
             if not jumped:
                 next_offset = offset
             break
         if length & 0xC0 == 0xC0:
+            if not allow_pointers:
+                raise ValueError("pointeur de compression en section question")
             if offset + 1 >= len(data):
                 raise ValueError("pointeur DNS tronqué")
             pointer = ((length & 0x3F) << 8) | data[offset + 1]
@@ -137,14 +165,23 @@ def read_name(data: bytes, offset: int) -> tuple[str, int]:
                 next_offset = offset + 2
             jumped = True
             pointer_hops += 1
-            if pointer_hops > 10:
+            if pointer_hops > _MAX_POINTER_HOPS:
                 raise ValueError("boucle de compression DNS")
             offset = pointer
             continue
+        if length > _MAX_LABEL_LEN:
+            raise ValueError("label DNS trop long")
         if offset + 1 + length > len(data):
             raise ValueError("label DNS tronqué")
         raw_label = data[offset + 1 : offset + 1 + length]
-        labels.append(raw_label.decode("ascii", errors="replace").lower())
+        # Encodage ASCII STRICT (pas de errors="replace") : un label non-ASCII
+        # est malformé/ambigu => ValueError (UnicodeDecodeError ⊂ ValueError)
+        # => refus fail-closed. Les noms légitimes de ce périmètre sont ASCII
+        # (noms de domaine / punycode).
+        labels.append(raw_label.decode("ascii").lower())
+        wire_len += 1 + length
+        if wire_len > _MAX_NAME_LEN:
+            raise ValueError("nom DNS trop long")
         offset += 1 + length
         if not jumped:
             next_offset = offset
@@ -177,6 +214,37 @@ class ParsedResponse:
     question_name: str = ""
 
 
+@dataclass(frozen=True, slots=True)
+class QueryInfo:
+    """Requête DNS analysée strictement (Lot B / S6-RV2 — corrélation)."""
+
+    qid: int
+    opcode: int
+    qname: str
+    qtype: int
+    qclass: int
+
+
+def parse_query(data: bytes) -> QueryInfo:
+    """Analyse une requête DNS (durcissement Lot C : question non compressée,
+    QDCOUNT == 1). Lève ``ValueError`` sur requête illisible ou non standard —
+    l'appelant ne la transfère jamais (fail-closed). Une requête standard porte
+    exactement une question ; l'EDNS0 (OPT en additional) ne change rien ici.
+    """
+    if len(data) < 12:
+        raise ValueError("requête DNS courte")
+    qid, flags, qdcount, _ancount, _nscount, _arcount = struct.unpack("!HHHHHH", data[:12])
+    if qdcount != 1:
+        raise ValueError(f"QDCOUNT requête invalide : {qdcount}")
+    opcode = (flags >> OPCODE_SHIFT) & OPCODE_MASK
+    # Lot C : la question ne doit JAMAIS être compressée (RFC 1035).
+    qname, offset = read_name(data, 12, allow_pointers=False)
+    if offset + 4 > len(data):
+        raise ValueError("question de requête tronquée")
+    qtype, qclass = struct.unpack("!HH", data[offset : offset + 4])
+    return QueryInfo(qid=qid, opcode=opcode, qname=qname, qtype=qtype, qclass=qclass)
+
+
 def _parse_records(
     data: bytes, offset: int, count: int
 ) -> tuple[list[DnsRecord], int, bool]:
@@ -194,7 +262,19 @@ def _parse_records(
             return records, offset, False
         if offset + 10 > len(data):
             return records, offset, False
-        rtype, _rclass, _ttl, rdlength = struct.unpack("!HHIH", data[offset : offset + 10])
+        rtype, rclass, _ttl, rdlength = struct.unpack("!HHIH", data[offset : offset + 10])
+        # Lot C (S6-RV3) : classe DNS — seule IN (1) est légitime en réponse,
+        # sauf OPT (EDNS0) dont le champ classe porte la taille du tampon UDP.
+        if rtype != TYPE_OPT and rclass != CLASS_IN:
+            raise ValueError(f"classe DNS invalide pour le type {rtype} : {rclass}")
+        # Lot C (S6-RV3) : RDLENGTH imposés par type — une longueur incohérente
+        # rend la réponse malformée/ambiguë => refus (ValueError => parse error).
+        if rtype == TYPE_A and rdlength != _RDLEN_A:
+            raise ValueError(f"RDLENGTH A invalide : {rdlength}")
+        if rtype == TYPE_AAAA and rdlength != _RDLEN_AAAA:
+            raise ValueError(f"RDLENGTH AAAA invalide : {rdlength}")
+        if rtype == TYPE_CNAME and rdlength < 1:
+            raise ValueError("RDLENGTH CNAME invalide (rdata vide)")
         rdata_offset = offset + 10
         offset = rdata_offset
         if offset + rdlength > len(data):
@@ -218,7 +298,11 @@ def parse_response(data: bytes) -> ParsedResponse:
     offset = 12
     question_name = ""
     for _ in range(qdcount):
-        question_name, offset = read_name(data, offset)
+        # Lot C (S6-RV3) : la section question ne doit JAMAIS être compressée
+        # (RFC 1035) — un pointeur en question rend la réponse malformée.
+        question_name, offset = read_name(data, offset, allow_pointers=False)
+        if offset + 4 > len(data):
+            raise ValueError("question de réponse tronquée")
         offset += 4  # QTYPE + QCLASS
     records: list[DnsRecord] = []
     complete = True
@@ -226,6 +310,12 @@ def parse_response(data: bytes) -> ParsedResponse:
         parsed, offset, sec_complete = _parse_records(data, offset, count)
         records.extend(parsed)
         complete = complete and sec_complete
+    # Lot C (S6-RV3) : données résiduelles inattendues après la dernière
+    # section => réponse malformée/ambiguë => refus. Vérifié uniquement si
+    # l'analyse est complète (une troncature est déjà signalée par
+    # ``complete=False`` et traitée par le cœur de filtrage, pas ici).
+    if complete and offset != len(data):
+        raise ValueError("données résiduelles inattendues après les sections DNS")
     return ParsedResponse(
         qid=qid,
         rcode=flags & RCODE_MASK,
@@ -435,24 +525,27 @@ def _cname_target(message: bytes, record: DnsRecord) -> str | None:
 def filter_response(response: bytes, authorizer: FragmentAuthorizer) -> FilterDecision:
     """Décide si une réponse DNS peut être remise au client (pur, fail-closed).
 
-    Règles (DEC-014) :
+    Invariant DEC-014 (Lot A / S6-RV1) : **toute cible CNAME rencontrée doit
+    être autorisée par A ∪ B, QUEL QUE SOIT le RCODE et dans quelle que section
+    elle se trouve** (answer/authority/additional). Une réponse négative
+    (NXDOMAIN/SERVFAIL/REFUSED) n'est JAMAIS une voie de contournement.
+
+    Règles (DEC-014), appliquées dans cet ordre :
     - réponse mal formée / illisible => REFUSED (fail-closed) ;
-    - analyse incomplète (enregistrement annoncé tronqué/absent) :
-        * si le bit TC est positionné (troncature attendue, le client repassera
-          en TCP où le filtre re-analyse intégralement) : on contrôle les
-          enregistrements **visibles** ; cible/propriétaire non autorisé =>
-          REFUSED, sinon transfert avec TC préservé ;
-        * sans TC : réponse malformée => REFUSED (fail-closed) ;
-    - rcode != NOERROR : NXDOMAIN/REFUSED/SERVFAIL sont sûrs (aucune adresse)
-      et transférés ; une réponse non-NOERROR portant un A/AAAA est
-      incohérente => REFUSED (fail-closed) ;
-    - rcode == NOERROR :
-        * tout CNAME dont la cible n'est pas autorisée (A ∪ B / host-record)
-          => REFUSED de toute la réponse (contrat qui ferme S6) ;
-        * tout A/AAAA dont le nom propriétaire n'est pas autorisé => REFUSED
-          (défense en profondeur : aucune adresse hors politique) ;
-        * plus de ``_MAX_CNAME_PER_RESPONSE`` CNAME => incohérent => REFUSED ;
-        * sinon => transfert de la réponse originale (octets intacts).
+    - analyse incomplète (enregistrement annoncé tronqué/absent) sans TC =>
+      REFUSED (malformée), quel que soit le RCODE ;
+    - contrôle des cibles CNAME (toutes sections, tous RCODE) : cible non
+      autorisée, illisible, ou plus de ``_MAX_CNAME_PER_RESPONSE`` CNAME =>
+      REFUSED de toute la réponse (contrat qui ferme S6) ;
+    - rcode != NOERROR : aucune adresse (A/AAAA) ne doit être présente
+      (incohérence => REFUSED) ; sinon réponse négative sûre (pas d'adresse)
+      transférée ;
+    - rcode == NOERROR : défense en profondeur — tout A/AAAA dont le nom
+      propriétaire n'est pas autorisé => REFUSED ;
+    - troncature avec TC : enregistrements visibles tous autorisés => transfert
+      avec TC préservé (le client repassera en TCP, où le filtre re-analyse la
+      réponse complète — pas de fuite via TCP) ;
+    - sinon => transfert de la réponse originale (octets intacts).
     """
     try:
         parsed = parse_response(response)
@@ -460,33 +553,46 @@ def filter_response(response: bytes, authorizer: FragmentAuthorizer) -> FilterDe
         return FilterDecision(False, "response_parse_error")
 
     records = parsed.records
+    tc = parsed.tc
+    incomplete = not parsed.complete
 
-    # Réponse non-NOERROR : sûre a priori (pas d'adresse), sauf incohérence.
+    # Lot C : analyse incomplète sans TC => réponse malformée => refus sûr
+    # (quel que soit le RCODE).
+    if incomplete and not tc:
+        return FilterDecision(False, "incomplete_response_without_tc")
+
+    # Invariant DEC-014 (Lot A / S6-RV1) : TOUTE cible CNAME rencontrée dans la
+    # réponse — dans n'importe quelle section (answer/authority/additional) et
+    # QUEL QUE SOIT le RCODE — doit être autorisée par A ∪ B. Une réponse
+    # négative (NXDOMAIN/SERVFAIL/REFUSED) ne doit JAMAIS devenir une voie de
+    # contournement : elle peut porter un CNAME vers une cible hors politique.
+    cname_count = 0
+    for record in records:
+        if record.rtype != TYPE_CNAME:
+            continue
+        cname_count += 1
+        if cname_count > _MAX_CNAME_PER_RESPONSE:
+            return FilterDecision(False, "cname_chain_too_deep")
+        target = _cname_target(response, record)
+        if target is None:
+            # Cible illisible : ambiguïté => jamais d'autorisation implicite.
+            return FilterDecision(False, "cname_target_unreadable")
+        if not authorizer.is_authorized(target):
+            return FilterDecision(False, f"cname_target_not_authorized:{target}")
+
+    # Réponse non-NOERROR : les cibles CNAME ont déjà été contrôlées ci-dessus
+    # (invariant DEC-014) ; aucune adresse (A/AAAA) ne doit être présente
+    # (incohérence => refus). Sinon la réponse négative est sûre (pas d'adresse)
+    # et transférée.
     if parsed.rcode != RCODE_NOERROR:
         if any(r.rtype in (TYPE_A, TYPE_AAAA) for r in records):
             return FilterDecision(False, f"non_noerror_with_addresses_rcode={parsed.rcode}")
         return FilterDecision(True, f"non_noerror_rcode={parsed.rcode}")
 
-    # NOERROR : contrôle d'autorisation par enregistrement.
-    tc = parsed.tc
-    incomplete = not parsed.complete
-    if incomplete and not tc:
-        # Troncature inattendue (pas de TC) : réponse malformée => refus sûr.
-        return FilterDecision(False, "incomplete_response_without_tc")
-
-    cname_count = 0
+    # NOERROR : défense en profondeur sur les propriétaires A/AAAA — aucune
+    # adresse dont le nom propriétaire est hors A ∪ B.
     for record in records:
-        if record.rtype == TYPE_CNAME:
-            cname_count += 1
-            if cname_count > _MAX_CNAME_PER_RESPONSE:
-                return FilterDecision(False, "cname_chain_too_deep")
-            target = _cname_target(response, record)
-            if target is None:
-                # Cible illisible : ambiguïté => jamais d'autorisation implicite.
-                return FilterDecision(False, "cname_target_unreadable")
-            if not authorizer.is_authorized(target):
-                return FilterDecision(False, f"cname_target_not_authorized:{target}")
-        elif record.rtype in (TYPE_A, TYPE_AAAA):
+        if record.rtype in (TYPE_A, TYPE_AAAA):
             if not authorizer.is_authorized(record.name):
                 return FilterDecision(False, f"address_owner_not_authorized:{record.name}")
 
@@ -494,6 +600,44 @@ def filter_response(response: bytes, authorizer: FragmentAuthorizer) -> FilterDe
     # autorisés ; on transfère en préservant TC (le client repassera en TCP,
     # où le filtre re-analyse la réponse complète — pas de fuite via TCP).
     return FilterDecision(True, "ok_tc_preserved" if tc else "ok")
+
+
+def check_query_response_match(query: bytes, response: bytes) -> str | None:
+    """Corrélation requête/réponse stricte (Lot B / S6-RV2).
+
+    Retourne ``None`` si la réponse est strictement cohérente avec la requête,
+    sinon un motif de refus (=> REFUSED fail-closed). Vérifie : identifiant DNS
+    (qid), bit QR, opcode, nombre de questions, et **correspondance exacte** de
+    la question (nom, type, classe). Toute incohérence est un refus — jamais
+    d'autorisation implicite. La question de la réponse ne doit pas être
+    compressée (RFC 1035).
+    """
+    try:
+        q = parse_query(query)
+    except (ValueError, struct.error, IndexError) as exc:
+        return f"query_parse_error:{exc}"
+    try:
+        if len(response) < 12:
+            return "response_too_short"
+        r_qid, r_flags, r_qdcount = struct.unpack("!HHH", response[:6])
+        if r_qid != q.qid:
+            return "qid_mismatch"
+        if not r_flags & FLAG_QR:
+            return "response_missing_qr"
+        r_opcode = (r_flags >> OPCODE_SHIFT) & OPCODE_MASK
+        if r_opcode != q.opcode:
+            return "opcode_mismatch"
+        if r_qdcount != 1:
+            return f"response_qdcount_invalid:{r_qdcount}"
+        r_qname, r_offset = read_name(response, 12, allow_pointers=False)
+        if r_offset + 4 > len(response):
+            return "response_question_truncated"
+        r_qtype, r_qclass = struct.unpack("!HH", response[r_offset : r_offset + 4])
+        if (r_qname, r_qtype, r_qclass) != (q.qname, q.qtype, q.qclass):
+            return "question_mismatch"
+        return None
+    except (ValueError, struct.error, IndexError) as exc:
+        return f"response_correlation_parse_error:{exc}"
 
 
 # --------------------------------------------------------------------------
@@ -535,7 +679,13 @@ class DnsFilterProxy:
         self._udp_socket: socket.socket | None = None
         self._tcp_socket: socket.socket | None = None
         self._threads: list[threading.Thread] = []
-        self.stats: dict[str, int] = {"forwarded": 0, "refused": 0, "upstream_error": 0}
+        self.stats: dict[str, int] = {
+            "forwarded": 0,
+            "refused": 0,
+            "upstream_error": 0,
+            "invalid_query": 0,
+            "correlation_refused": 0,
+        }
         self._stats_lock = threading.Lock()
 
     def _bump(self, key: str) -> None:
@@ -543,12 +693,19 @@ class DnsFilterProxy:
             self.stats[key] = self.stats.get(key, 0) + 1
 
     def _forward_udp(self, query: bytes) -> bytes | None:
-        """Transfère une requête UDP à dnsmasq ; réponse brute ou None."""
+        """Transfère une requête UDP à dnsmasq ; réponse brute ou None.
+
+        Lot B (S6-RV2) : socket UDP **connectée** — le noyau ne délivre que les
+        datagrammes provenant du résolveur configuré (dnsmasq), ce qui exclut
+        une réponse d'une source inattendue sur ce saut (corrélation au niveau
+        adresse IP/port, en plus de la corrélation DNS qid/question).
+        """
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             sock.settimeout(self._upstream_timeout)
-            sock.sendto(query, (self._dnsmasq_host, self._dnsmasq_port))
-            data, _ = sock.recvfrom(_MAX_MESSAGE_BYTES)
+            sock.connect((self._dnsmasq_host, self._dnsmasq_port))
+            sock.send(query)
+            data = sock.recv(_MAX_MESSAGE_BYTES)
             return data
         except (OSError, TimeoutError):
             return None
@@ -592,11 +749,19 @@ class DnsFilterProxy:
         """Applique le filtrage ; retourne les octets à remettre au client.
 
         ``None`` en sortie == amont injoignable => REFUSED fail-closed (jamais
-        de silence, jamais de transfert non filtré).
+        de silence, jamais de transfert non filtré). Lot B (S6-RV2) :
+        corrélation stricte requête/réponse **avant** tout transfert — une
+        réponse incohérente (qid, QR, opcode, QDCOUNT, question) est refusée.
         """
         if response is None:
             self._bump("upstream_error")
             self._bump("refused")
+            return build_refused(query)
+        mismatch = check_query_response_match(query, response)
+        if mismatch is not None:
+            self._bump("correlation_refused")
+            self._bump("refused")
+            logger.info("DNS refusé (corrélation requête/réponse) motif=%s", mismatch)
             return build_refused(query)
         decision = filter_response(response, self._authorizer)
         if decision.forward:
@@ -616,6 +781,14 @@ class DnsFilterProxy:
             except OSError:
                 if self._stop.is_set():
                     break
+                continue
+            # Lot B (S6-RV2) : requête validée strictement AVANT transfert. Une
+            # requête illisible/non standard n'est jamais transférée à dnsmasq
+            # (abandonnée — fail-closed ; pas de réponse car non corrélable).
+            try:
+                parse_query(query)
+            except (ValueError, struct.error, IndexError):
+                self._bump("invalid_query")
                 continue
             try:
                 out = self._decide(query, self._forward_udp(query))
@@ -638,6 +811,12 @@ class DnsFilterProxy:
                 return
             query = self._recv_exact(conn, length)
             if query is None:
+                return
+            # Lot B (S6-RV2) : requête validée strictement AVANT transfert.
+            try:
+                parse_query(query)
+            except (ValueError, struct.error, IndexError):
+                self._bump("invalid_query")
                 return
             out = self._decide(query, self._forward_tcp(query))
             if out is not None:
