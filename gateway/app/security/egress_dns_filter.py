@@ -110,6 +110,41 @@ _MAX_CNAME_PER_RESPONSE = 64  # garde bornée : au-delà, réponse incohérente 
 _SERVER_LINE_RE = re.compile(r"^\s*server=/(?P<domain>[^/]+)/(?P<upstream>\S+)\s*$")
 _HOST_RECORD_RE = re.compile(r"^\s*host-record\s*=\s*(?P<entry>[^\s#]+)")
 
+# --- Lot A / S6-RV4 : contrat de requête supporté ---------------------------
+# Opcode supporté : seul le « standard query » (0). IQUERY (1), STATUS (2),
+# NOTIFY (4), UPDATE (5) et toute autre valeur sont VOLONTAIREMENT non
+# supportés => requête refusée (jamais transférée à dnsmasq).
+OPCODE_STANDARD_QUERY = 0
+# QTYPE : 0 est réservé (invalide en requête). Le filtre est AGNOSTIQUE du
+# QTYPE — le filtrage des réponses est par nom (DEC-014), indépendant du type
+# interrogé. Aucun whitelist de QTYPE n'est imposé (ne pas rejeter arbitrairement
+# des requêtes valides : `dig ANY`=255, dnsx a/aaaa/cname/ns/mx/txt/soa,
+# subfinder, httpx). Seul QTYPE=0 (réservé) est refusé.
+QTYPE_RESERVED = 0
+# QCLASS : seule la classe IN (1) est supportée (résolution de ce périmètre).
+# CHAOS (3), HESIOD (4), ANY (255) => non supportés => requête refusée.
+QCLASS_SUPPORTED = CLASS_IN
+
+# --- Lot B / S6-RV5 : modèle d'erreurs de décodage --------------------------
+# Distinction FONDAMENTALE entre troncature légitime et malformation structurelle
+# (les deux ne doivent jamais être confondues ni converties en « incomplete »
+# autorisant le transfert). Les deux dérivent de ``ValueError`` pour rester
+# capturés par les sites existants (fail-closed par défaut), tout en permettant
+# une capture spécifique.
+class DnsMalformed(ValueError):
+    """Erreur STRUCTURELLE de décodage DNS : pointeur invalide / hors limites /
+    en boucle, label ou nom trop long, encodage non-ASCII, classe ou RDLENGTH
+    incohérents, RDATA CNAME résiduel (le décodage du nom ne consomme pas
+    exactement le RDLENGTH annoncé), QR/opcode/QDCOUNT/sections invalides,
+    données résiduelles. => **REFUS fail-closed, MÊME si TC est positionné**
+    (une réponse malformée n'est jamais une troncature légitime)."""
+
+
+class DnsTruncated(ValueError):
+    """Données du message ÉPUISÉES pendant le décodage (troncature au niveau
+    fil). Légitime **seulement si TC=1** (le client reprendra en TCP, où le
+    filtre re-analyse la réponse complète) ; sans TC => malformé => refus."""
+
 
 # --------------------------------------------------------------------------
 # Codec DNS (structure du fil) — logique éprouvée du probe B5.2.3.1 (compression,
@@ -125,18 +160,15 @@ def encode_name(name: str) -> bytes:
 
 
 def read_name(data: bytes, offset: int, *, allow_pointers: bool = True) -> tuple[str, int]:
-    """Lit un nom DNS depuis ``offset`` (durcissement Lot C / S6-RV3).
+    """Lit un nom DNS depuis ``offset`` (durcissement Lot C/RV3 + Lot B/RV5).
 
-    Retourne (nom_en_minuscules_sans_point_final, offset_suivant). Lève
-    ``ValueError`` (dont ``UnicodeDecodeError``) sur toute anomalie => appelant
-    fail-closed :
-    - nom/label tronqué, pointeur hors limites ou en boucle (borné
-      ``_MAX_POINTER_HOPS``) ;
-    - label > ``_MAX_LABEL_LEN`` (63) ou nom > ``_MAX_NAME_LEN`` (255 octets
-      en format fil) ;
-    - label non-ASCII (encodage strict : aucun caractère de remplacement) ;
-    - pointeur de compression alors que ``allow_pointers=False`` (section
-      question : un nom de question ne doit JAMAIS être compressé — RFC 1035).
+    Retourne (nom_en_minuscules_sans_point_final, offset_suivant). Distinge
+    explicitement (Lot B / S6-RV5) :
+    - ``DnsTruncated`` : données du message ÉPUISÉES (troncature au niveau fil —
+      légitime seulement si TC=1) ;
+    - ``DnsMalformed`` : erreur STRUCTURELLE (pointeur en section question,
+      pointeur hors limites ou en boucle, label > 63, nom > 255, label non-ASCII)
+      => refus fail-closed même si TC.
     """
     labels: list[str] = []
     wire_len = 0  # octets cumulés du nom en format fil (contrôle _MAX_NAME_LEN)
@@ -145,43 +177,50 @@ def read_name(data: bytes, offset: int, *, allow_pointers: bool = True) -> tuple
     pointer_hops = 0
     while True:
         if offset >= len(data):
-            raise ValueError("nom DNS tronqué")
+            raise DnsTruncated("nom DNS tronqué (données épuisées)")
         length = data[offset]
         if length == 0:
             offset += 1
             wire_len += 1
             if wire_len > _MAX_NAME_LEN:
-                raise ValueError("nom DNS trop long")
+                raise DnsMalformed("nom DNS trop long")
             if not jumped:
                 next_offset = offset
             break
         if length & 0xC0 == 0xC0:
             if not allow_pointers:
-                raise ValueError("pointeur de compression en section question")
+                raise DnsMalformed("pointeur de compression en section question")
             if offset + 1 >= len(data):
-                raise ValueError("pointeur DNS tronqué")
+                raise DnsTruncated("pointeur DNS tronqué (données épuisées)")
             pointer = ((length & 0x3F) << 8) | data[offset + 1]
             if not jumped:
                 next_offset = offset + 2
             jumped = True
             pointer_hops += 1
             if pointer_hops > _MAX_POINTER_HOPS:
-                raise ValueError("boucle de compression DNS")
+                raise DnsMalformed("boucle de compression DNS")
+            if pointer >= len(data):
+                # Pointeur au-delà du message : structurellement invalide (pas
+                # une troncature — les pointeurs visent des positions antérieures)
+                # => malformé => refus (fail-closed, ambiguïté jamais autorisée).
+                raise DnsMalformed("pointeur de compression hors limites")
             offset = pointer
             continue
         if length > _MAX_LABEL_LEN:
-            raise ValueError("label DNS trop long")
+            raise DnsMalformed("label DNS trop long")
         if offset + 1 + length > len(data):
-            raise ValueError("label DNS tronqué")
+            raise DnsTruncated("label DNS tronqué (données épuisées)")
         raw_label = data[offset + 1 : offset + 1 + length]
         # Encodage ASCII STRICT (pas de errors="replace") : un label non-ASCII
-        # est malformé/ambigu => ValueError (UnicodeDecodeError ⊂ ValueError)
-        # => refus fail-closed. Les noms légitimes de ce périmètre sont ASCII
-        # (noms de domaine / punycode).
-        labels.append(raw_label.decode("ascii").lower())
+        # est malformé/ambigu => DnsMalformed => refus fail-closed. Les noms
+        # légitimes de ce périmètre sont ASCII (noms de domaine / punycode).
+        try:
+            labels.append(raw_label.decode("ascii").lower())
+        except UnicodeDecodeError as exc:
+            raise DnsMalformed("label DNS non-ASCII") from exc
         wire_len += 1 + length
         if wire_len > _MAX_NAME_LEN:
-            raise ValueError("nom DNS trop long")
+            raise DnsMalformed("nom DNS trop long")
         offset += 1 + length
         if not jumped:
             next_offset = offset
@@ -195,11 +234,17 @@ class DnsRecord:
     ``rdata_offset`` est l'offset du rdata **dans le message complet** : la
     cible d'un CNAME y est relue avec gestion de la compression (un pointeur
     dans le rdata d'un CNAME est résolu dans le message, pas isolément).
+    ``rdlength`` est la longueur annoncée (contrôle Lot B/RV5 : « le décodage
+    du CNAME consomme exactement le RDLENGTH annoncé »). ``complete=False`` si
+    le rdata a été coupé par une troncature (données épuisées) — l'enregistrement
+    est alors partiel (nom propriétaire lisible, rdata incomplet).
     """
 
     name: str
     rtype: int
     rdata_offset: int
+    rdlength: int = 0
+    complete: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,7 +254,7 @@ class ParsedResponse:
     qid: int
     rcode: int
     tc: bool  # bit TC brut (troncature signalée par le serveur)
-    complete: bool  # False si un enregistrement annoncé est tronqué/absent
+    truncated: bool  # True si le décodage a épuisé les données (légitime si TC seulement)
     records: tuple[DnsRecord, ...]
     question_name: str = ""
 
@@ -226,101 +271,164 @@ class QueryInfo:
 
 
 def parse_query(data: bytes) -> QueryInfo:
-    """Analyse une requête DNS (durcissement Lot C : question non compressée,
-    QDCOUNT == 1). Lève ``ValueError`` sur requête illisible ou non standard —
-    l'appelant ne la transfère jamais (fail-closed). Une requête standard porte
-    exactement une question ; l'EDNS0 (OPT en additional) ne change rien ici.
+    """Analyse STRICTE d'une requête DNS (Lot A / S6-RV4).
+
+    Contrat de requête supporté : QR=0 (requête, jamais réponse), opcode
+    « standard query » (0 — seuls opcode supporté ; IQUERY/STATUS/NOTIFY/UPDATE
+    et autres sont volontairement non supportés), QDCOUNT=1, ANCOUNT=NSCOUNT=0,
+    ARCOUNT ≤ 1 (au plus un OPT EDNS0), QNAME non compressé et valide, QTYPE ≠ 0
+    (0 réservé ; le filtre est agnostique du QTYPE — filtrage par nom, DEC-014),
+    QCLASS=IN, aucune donnée résiduelle. Toute violation lève
+    ``DnsMalformed``/``DnsTruncated`` (⊂ ``ValueError``) => la requête n'est
+    JAMAIS transférée à dnsmasq (fail-closed).
     """
     if len(data) < 12:
-        raise ValueError("requête DNS courte")
-    qid, flags, qdcount, _ancount, _nscount, _arcount = struct.unpack("!HHHHHH", data[:12])
-    if qdcount != 1:
-        raise ValueError(f"QDCOUNT requête invalide : {qdcount}")
+        raise DnsMalformed("requête DNS courte")
+    qid, flags, qdcount, ancount, nscount, arcount = struct.unpack("!HHHHHH", data[:12])
+    # RV4 : QR doit indiquer une REQUÊTE (QR=0), jamais une réponse.
+    if flags & FLAG_QR:
+        raise DnsMalformed("QR=1 dans une requête (réponse, pas une requête)")
+    # RV4 : opcode dans le périmètre explicitement supporté (standard query).
     opcode = (flags >> OPCODE_SHIFT) & OPCODE_MASK
-    # Lot C : la question ne doit JAMAIS être compressée (RFC 1035).
+    if opcode != OPCODE_STANDARD_QUERY:
+        raise DnsMalformed(f"opcode de requête non supporté : {opcode}")
+    # RV4 : contrat des sections d'une requête (1 question, pas d'answer/authority).
+    if qdcount != 1:
+        raise DnsMalformed(f"QDCOUNT requête invalide : {qdcount}")
+    if ancount != 0 or nscount != 0:
+        raise DnsMalformed(f"requête avec sections answer/authority : an={ancount} ns={nscount}")
+    if arcount > 1:
+        raise DnsMalformed(f"ARCOUNT requête invalide (EDNS > 1 OPT) : {arcount}")
+    # Question (non compressée — Lot C / RV4).
     qname, offset = read_name(data, 12, allow_pointers=False)
     if offset + 4 > len(data):
-        raise ValueError("question de requête tronquée")
+        raise DnsMalformed("question de requête tronquée")
     qtype, qclass = struct.unpack("!HH", data[offset : offset + 4])
+    offset += 4
+    # RV4 : QTYPE valide (0 = réservé, refusé), QCLASS supporté (IN).
+    if qtype == QTYPE_RESERVED:
+        raise DnsMalformed("QTYPE requête réservé/invalide (0)")
+    if qclass != QCLASS_SUPPORTED:
+        raise DnsMalformed(f"QCLASS requête non supporté : {qclass}")
+    # RV4 : section additional contrôlée selon le contrat EDNS0 supporté
+    # (au plus un OPT, type 41, consommé exactement — pas de résiduel).
+    if arcount == 1:
+        opt_records, offset, opt_truncated = _parse_records(data, offset, 1)
+        if opt_truncated:
+            raise DnsMalformed("OPT EDNS de requête tronqué")
+        if len(opt_records) != 1 or opt_records[0].rtype != TYPE_OPT:
+            raise DnsMalformed("section additional de requête : OPT (type 41) attendu")
+    # RV4 : aucune donnée résiduelle après la requête.
+    if offset != len(data):
+        raise DnsMalformed("données résiduelles après la requête DNS")
     return QueryInfo(qid=qid, opcode=opcode, qname=qname, qtype=qtype, qclass=qclass)
 
 
 def _parse_records(
     data: bytes, offset: int, count: int
 ) -> tuple[list[DnsRecord], int, bool]:
-    """Parse jusqu'à ``count`` enregistrements. Retourne (records, offset, complete).
+    """Parse jusqu'à ``count`` enregistrements. Retourne (records, offset, truncated).
 
-    ``complete=False`` si les données s'arrêtent avant d'avoir lu ``count``
-    enregistrements entiers (réponse tronquée / TC / malformée) — l'appelant
-    decide fail-closed.
+    Lot B / S6-RV5 : distingue explicitement troncature légitime et
+    malformation structurelle —
+    - ``DnsMalformed`` (classe invalide, RDLENGTH incohérent, nom/pointeur/
+      encodage invalide **hors boundary de données**) est **levé** => refus
+      (fail-closed), même si TC est positionné ;
+    - épuisement des données (``DnsTruncated`` du nom, en-tête ou rdata coupé)
+      => ``truncated=True`` (légitime seulement si TC=1 ; l'enregistrement
+      partiel est conservé avec ``complete=False``, nom propriétaire lisible).
     """
     records: list[DnsRecord] = []
+    truncated = False
     for _ in range(count):
         try:
             name, offset = read_name(data, offset)
-        except (ValueError, IndexError):
-            return records, offset, False
+        except DnsTruncated:
+            truncated = True
+            break
+        # DnsMalformed (nom/pointeur/label/encodage invalide) propage => refus.
         if offset + 10 > len(data):
-            return records, offset, False
+            truncated = True  # en-tête d'enregistrement coupé (données épuisées)
+            break
         rtype, rclass, _ttl, rdlength = struct.unpack("!HHIH", data[offset : offset + 10])
         # Lot C (S6-RV3) : classe DNS — seule IN (1) est légitime en réponse,
         # sauf OPT (EDNS0) dont le champ classe porte la taille du tampon UDP.
         if rtype != TYPE_OPT and rclass != CLASS_IN:
-            raise ValueError(f"classe DNS invalide pour le type {rtype} : {rclass}")
-        # Lot C (S6-RV3) : RDLENGTH imposés par type — une longueur incohérente
-        # rend la réponse malformée/ambiguë => refus (ValueError => parse error).
+            raise DnsMalformed(f"classe DNS invalide pour le type {rtype} : {rclass}")
+        # Lot C (S6-RV3) : RDLENGTH imposés par type — longueur incohérente =>
+        # malformé (DnsMalformed => refus, même si TC).
         if rtype == TYPE_A and rdlength != _RDLEN_A:
-            raise ValueError(f"RDLENGTH A invalide : {rdlength}")
+            raise DnsMalformed(f"RDLENGTH A invalide : {rdlength}")
         if rtype == TYPE_AAAA and rdlength != _RDLEN_AAAA:
-            raise ValueError(f"RDLENGTH AAAA invalide : {rdlength}")
+            raise DnsMalformed(f"RDLENGTH AAAA invalide : {rdlength}")
         if rtype == TYPE_CNAME and rdlength < 1:
-            raise ValueError("RDLENGTH CNAME invalide (rdata vide)")
+            raise DnsMalformed("RDLENGTH CNAME invalide (rdata vide)")
         rdata_offset = offset + 10
         offset = rdata_offset
         if offset + rdlength > len(data):
-            # rdata tronqué : on conserve l'enregistrement (nom/type) pour le
-            # contrôle, mais marque l'analyse incomplète.
-            records.append(DnsRecord(name=name, rtype=rtype, rdata_offset=rdata_offset))
-            return records, offset, False
-        records.append(DnsRecord(name=name, rtype=rtype, rdata_offset=rdata_offset))
+            # rdata coupé (données épuisées) : on conserve l'enregistrement
+            # (nom propriétaire lisible) en le marquant PARTIEL (complete=False)
+            # et la réponse tronquée.
+            records.append(
+                DnsRecord(
+                    name=name, rtype=rtype, rdata_offset=rdata_offset,
+                    rdlength=rdlength, complete=False,
+                )
+            )
+            truncated = True
+            break
+        records.append(
+            DnsRecord(
+                name=name, rtype=rtype, rdata_offset=rdata_offset,
+                rdlength=rdlength, complete=True,
+            )
+        )
         offset += rdlength
-    return records, offset, True
+    return records, offset, truncated
 
 
 def parse_response(data: bytes) -> ParsedResponse:
-    """Analyse une réponse DNS (header + question + sections). Lève ValueError
-    sur header/question illisible ; les enregistrements tronqués sont signalés
-    par ``complete=False`` (pas d'exception) pour laisser la décision au cœur
-    de filtrage (fail-closed)."""
+    """Analyse une réponse DNS (header + question + sections).
+
+    Lot B / S6-RV5 : distingue explicitement trois états —
+    - **structurellement valide et complète** : ``truncated=False`` ;
+    - **structurellement valide mais tronquée** : ``truncated=True`` (légitime
+      seulement si TC=1 — reprise TCP) ;
+    - **malformée** : lève ``DnsMalformed`` (erreur de décodage structurelle,
+      données résiduelles, question tronquée/compressée) => refus, **même si TC
+      est positionné** (une malformation n'est jamais une troncature légitime).
+    """
     if len(data) < 12:
-        raise ValueError("réponse DNS courte")
+        raise DnsMalformed("réponse DNS courte")
     qid, flags, qdcount, ancount, nscount, arcount = struct.unpack("!HHHHHH", data[:12])
     offset = 12
     question_name = ""
     for _ in range(qdcount):
-        # Lot C (S6-RV3) : la section question ne doit JAMAIS être compressée
-        # (RFC 1035) — un pointeur en question rend la réponse malformée.
-        question_name, offset = read_name(data, offset, allow_pointers=False)
+        # Lot C/RV4 : la question ne doit JAMAIS être compressée (RFC 1035) ;
+        # une question tronquée ou malformée => malformé (non vérifiable).
+        try:
+            question_name, offset = read_name(data, offset, allow_pointers=False)
+        except DnsTruncated as exc:
+            raise DnsMalformed("question de réponse tronquée") from exc
         if offset + 4 > len(data):
-            raise ValueError("question de réponse tronquée")
+            raise DnsMalformed("question de réponse tronquée (qtype/qclass)")
         offset += 4  # QTYPE + QCLASS
     records: list[DnsRecord] = []
-    complete = True
+    truncated = False
     for count in (ancount, nscount, arcount):
-        parsed, offset, sec_complete = _parse_records(data, offset, count)
+        parsed, offset, sec_truncated = _parse_records(data, offset, count)
         records.extend(parsed)
-        complete = complete and sec_complete
-    # Lot C (S6-RV3) : données résiduelles inattendues après la dernière
-    # section => réponse malformée/ambiguë => refus. Vérifié uniquement si
-    # l'analyse est complète (une troncature est déjà signalée par
-    # ``complete=False`` et traitée par le cœur de filtrage, pas ici).
-    if complete and offset != len(data):
-        raise ValueError("données résiduelles inattendues après les sections DNS")
+        truncated = truncated or sec_truncated
+    # Lot B/RV5 : données résiduelles — vérifiées uniquement si l'analyse est
+    # complète (une troncature = données épuisées, pas de résiduel). Des données
+    # résiduelles après la dernière section => malformé => refus.
+    if not truncated and offset != len(data):
+        raise DnsMalformed("données résiduelles inattendues après les sections DNS")
     return ParsedResponse(
         qid=qid,
         rcode=flags & RCODE_MASK,
         tc=bool(flags & FLAG_TC),
-        complete=complete,
+        truncated=truncated,
         records=tuple(records),
         question_name=question_name,
     )
@@ -513,15 +621,6 @@ class FilterDecision:
     reason: str
 
 
-def _cname_target(message: bytes, record: DnsRecord) -> str | None:
-    """Relit la cible d'un CNAME depuis le message complet (gère la compression)."""
-    try:
-        target, _ = read_name(message, record.rdata_offset)
-        return target or None
-    except (ValueError, struct.error, IndexError):
-        return None
-
-
 def filter_response(response: bytes, authorizer: FragmentAuthorizer) -> FilterDecision:
     """Décide si une réponse DNS peut être remise au client (pur, fail-closed).
 
@@ -530,42 +629,50 @@ def filter_response(response: bytes, authorizer: FragmentAuthorizer) -> FilterDe
     elle se trouve** (answer/authority/additional). Une réponse négative
     (NXDOMAIN/SERVFAIL/REFUSED) n'est JAMAIS une voie de contournement.
 
+    Lot B / S6-RV5 — distinction EXPLICITE troncature / malformation :
+    - réponse **structurellement malformée** (``DnsMalformed`` : pointeur/label/
+      encodage invalide, classe/RDLENGTH incohérents, RDATA CNAME résiduel,
+      données résiduelles, question tronquée/compressée) => **REFUSED, MÊME si
+      TC est positionné** (une malformation n'est jamais une troncature légitime) ;
+    - réponse **structurellement valide mais tronquée** (``truncated``) :
+      légitime **seulement si TC=1** (le client reprend en TCP, où la réponse
+      complète est re-analysée) ; troncature **sans** TC => malformée => REFUSED ;
+    - CNAME tronqué par la troncature (rdata coupé, cible non entièrement
+      présente) : si TC, la cible n'est pas revérifiée ici (la reprise TCP le
+      fait intégralement) ; la portion tronquée ne contient pas d'adresse
+      utilisable de la cible.
+
     Règles (DEC-014), appliquées dans cet ordre :
-    - réponse mal formée / illisible => REFUSED (fail-closed) ;
-    - analyse incomplète (enregistrement annoncé tronqué/absent) sans TC =>
-      REFUSED (malformée), quel que soit le RCODE ;
-    - contrôle des cibles CNAME (toutes sections, tous RCODE) : cible non
-      autorisée, illisible, ou plus de ``_MAX_CNAME_PER_RESPONSE`` CNAME =>
-      REFUSED de toute la réponse (contrat qui ferme S6) ;
-    - rcode != NOERROR : aucune adresse (A/AAAA) ne doit être présente
-      (incohérence => REFUSED) ; sinon réponse négative sûre (pas d'adresse)
-      transférée ;
-    - rcode == NOERROR : défense en profondeur — tout A/AAAA dont le nom
-      propriétaire n'est pas autorisé => REFUSED ;
-    - troncature avec TC : enregistrements visibles tous autorisés => transfert
-      avec TC préservé (le client repassera en TCP, où le filtre re-analyse la
-      réponse complète — pas de fuite via TCP) ;
-    - sinon => transfert de la réponse originale (octets intacts).
+    1. malformée => REFUSED ;
+    2. tronquée sans TC => REFUSED ;
+    3. cibles CNAME (toutes sections, tous RCODE) : non autorisée, malformée,
+       rdata résiduel (décodage ≠ RDLENGTH), ou > ``_MAX_CNAME_PER_RESPONSE``
+       => REFUSED ;
+    4. rcode != NOERROR : présence d'A/AAAA => REFUSED (incohérence) ; sinon
+       réponse négative sûre (pas d'adresse) => transférée ;
+    5. rcode == NOERROR : propriétaire A/AAAA hors A ∪ B => REFUSED
+       (défense en profondeur) ;
+    6. sinon => transfert (TC préservé si tronquée légitime).
     """
     try:
         parsed = parse_response(response)
-    except (ValueError, struct.error, IndexError):
-        return FilterDecision(False, "response_parse_error")
+    except DnsMalformed as exc:
+        # Lot B/RV5 : malformation structurelle => refus, MÊME si TC est positionné.
+        return FilterDecision(False, f"response_malformed:{exc}")
+    except (ValueError, struct.error, IndexError) as exc:
+        return FilterDecision(False, f"response_parse_error:{exc}")
 
     records = parsed.records
     tc = parsed.tc
-    incomplete = not parsed.complete
+    truncated = parsed.truncated
 
-    # Lot C : analyse incomplète sans TC => réponse malformée => refus sûr
-    # (quel que soit le RCODE).
-    if incomplete and not tc:
-        return FilterDecision(False, "incomplete_response_without_tc")
+    # Lot B/RV5 : une troncature légitime suppose TC. Troncature sans TC =>
+    # malformée => refus (quel que soit le RCODE).
+    if truncated and not tc:
+        return FilterDecision(False, "truncated_without_tc")
 
-    # Invariant DEC-014 (Lot A / S6-RV1) : TOUTE cible CNAME rencontrée dans la
-    # réponse — dans n'importe quelle section (answer/authority/additional) et
-    # QUEL QUE SOIT le RCODE — doit être autorisée par A ∪ B. Une réponse
-    # négative (NXDOMAIN/SERVFAIL/REFUSED) ne doit JAMAIS devenir une voie de
-    # contournement : elle peut porter un CNAME vers une cible hors politique.
+    # Invariant DEC-014 (Lot A/RV1) : TOUTE cible CNAME rencontrée (toutes
+    # sections, tous RCODE) doit être autorisée par A ∪ B.
     cname_count = 0
     for record in records:
         if record.rtype != TYPE_CNAME:
@@ -573,32 +680,49 @@ def filter_response(response: bytes, authorizer: FragmentAuthorizer) -> FilterDe
         cname_count += 1
         if cname_count > _MAX_CNAME_PER_RESPONSE:
             return FilterDecision(False, "cname_chain_too_deep")
-        target = _cname_target(response, record)
-        if target is None:
-            # Cible illisible : ambiguïté => jamais d'autorisation implicite.
+        if not record.complete:
+            # CNAME tronqué (rdata coupé) : cible non entièrement présente. TC
+            # est garanti ci-dessus ; la reprise TCP en fera la vérification
+            # complète. La portion tronquée ne porte pas d'adresse utilisable
+            # de la cible => on ne refuse pas ici (préserve la reprise TCP).
+            continue
+        # CNAME complet : décoder la cible, vérifier que le décodage consomme
+        # EXACTEMENT le RDLENGTH annoncé (Lot B/RV5 : octets résiduels refusés),
+        # puis vérifier l'autorisation.
+        try:
+            target, end_offset = read_name(response, record.rdata_offset)
+        except DnsMalformed as exc:
+            return FilterDecision(False, f"cname_target_malformed:{exc}")
+        except (ValueError, struct.error, IndexError):
             return FilterDecision(False, "cname_target_unreadable")
+        if end_offset - record.rdata_offset != record.rdlength:
+            # Le nom décodé ne consomme pas exactement le RDLENGTH annoncé
+            # (octets résiduels ou débordants) => malformé => refus.
+            return FilterDecision(False, "cname_rdata_residual")
+        if not target:
+            return FilterDecision(False, "cname_target_empty")
         if not authorizer.is_authorized(target):
             return FilterDecision(False, f"cname_target_not_authorized:{target}")
 
-    # Réponse non-NOERROR : les cibles CNAME ont déjà été contrôlées ci-dessus
-    # (invariant DEC-014) ; aucune adresse (A/AAAA) ne doit être présente
-    # (incohérence => refus). Sinon la réponse négative est sûre (pas d'adresse)
-    # et transférée.
+    # Réponse non-NOERROR : cibles CNAME déjà contrôlées ci-dessus ; aucune
+    # adresse (A/AAAA) ne doit être présente (incohérence => refus). Sinon la
+    # réponse négative est sûre (pas d'adresse) et transférée.
     if parsed.rcode != RCODE_NOERROR:
         if any(r.rtype in (TYPE_A, TYPE_AAAA) for r in records):
             return FilterDecision(False, f"non_noerror_with_addresses_rcode={parsed.rcode}")
         return FilterDecision(True, f"non_noerror_rcode={parsed.rcode}")
 
     # NOERROR : défense en profondeur sur les propriétaires A/AAAA — aucune
-    # adresse dont le nom propriétaire est hors A ∪ B.
+    # adresse dont le nom propriétaire est hors A ∪ B. (A/AAAA tronqués : nom
+    # propriétaire lisible et contrôlé, rdata partiel non utilisable.)
     for record in records:
         if record.rtype in (TYPE_A, TYPE_AAAA):
             if not authorizer.is_authorized(record.name):
                 return FilterDecision(False, f"address_owner_not_authorized:{record.name}")
 
-    # Réponse tronquée avec TC : les enregistrements visibles sont tous
-    # autorisés ; on transfère en préservant TC (le client repassera en TCP,
-    # où le filtre re-analyse la réponse complète — pas de fuite via TCP).
+    # Troncature légitime avec TC : enregistrements visibles tous autorisés =>
+    # transfert avec TC préservé (le client repassera en TCP, où le filtre
+    # re-analyse la réponse complète — pas de fuite via TCP).
     return FilterDecision(True, "ok_tc_preserved" if tc else "ok")
 
 

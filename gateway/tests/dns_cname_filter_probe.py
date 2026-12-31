@@ -93,7 +93,7 @@ from app.security.egress_watcher import write_dnsmasq_fragment  # noqa: E402
 # Noms ajoutés à la politique baseline pour les démos runtime :
 # - many.test          : réponse > 512 octets => troncature dnsmasq (TC) + reprise TCP ;
 # - neg-cname-bad.test : NXDOMAIN + CNAME hors politique (Lot A en runtime).
-HARDENING_EXTRA_A = ["many.test", "neg-cname-bad.test"]
+HARDENING_EXTRA_A = ["many.test", "neg-cname-bad.test", "malformed-cname.test"]
 MANY_IPS = [f"93.184.200.{i}" for i in range(1, 41)]  # 40 A (~680 octets > 512)
 
 
@@ -143,6 +143,18 @@ class HardeningUpstream(FakeUpstream):
                 + cname_rdata
             )
             header = struct.pack("!HHHHHH", qid, 0x8183, 1, 1, 0, 0)  # NXDOMAIN
+            return header + encode_name(qname) + struct.pack("!HH", qtype, 1) + answers
+        if key == "malformed-cname.test":
+            # CNAME MALFORMÉ : rdata avec octets résiduels (RDLENGTH=20 > nom
+            # décodé « outside.test »=13) + cible hors politique. Éprouve la
+            # robustesse du filtre face à un CNAME structurellement invalide
+            # relayé (ou normalisé) par dnsmasq réel.
+            target_enc = encode_name("outside.test")
+            rdata = target_enc + b"\x00" * 7  # 7 octets résiduels
+            answers = (
+                encode_name(qname) + struct.pack("!HHIH", 5, 1, 30, len(rdata)) + rdata
+            )
+            header = struct.pack("!HHHHHH", qid, 0x8180, 1, 1, 0, 0)
             return header + encode_name(qname) + struct.pack("!HH", qtype, 1) + answers
         return super()._build(qid, qname, qtype)
 
@@ -468,6 +480,58 @@ def main() -> int:
             "(5 = le filtre refuse le NXDOMAIN+CNAME hors politique — Lot A ; "
             "3 = dnsmasq a déjà retiré le CNAME) — aucune adresse dans les deux cas",
             flush=True,
+        )
+
+        # --- Lot B/RV5 runtime : CNAME malformé (RDATA résiduel + cible hors
+        # politique). Que dnsmasq relaie le CNAME malformé tel quel ou le
+        # normalise, le filtre ne doit jamais laisser passer d'adresse hors
+        # politique (fail-closed) : refus (rcode=5) ou réponse sans adresse.
+        parsed = dns_query(filter_port, "malformed-cname.test", A_RECORD)
+        leaked = ips_of(parsed, A_RECORD) if parsed else []
+        record(
+            "S-MALFORMEDCNAME : CNAME malformé (RDATA résiduel + cible hors politique) => aucune adresse hors politique",
+            parsed is not None and not leaked and IP_OUTSIDE_A not in leaked,
+            describe(parsed),
+        )
+        print(
+            f"[OBS] S-MALFORMEDCNAME : rcode={parsed['rcode'] if parsed else '?'} addresses={leaked} "
+            "— le filtre refuse le CNAME malformé/cible hors politique ; aucune adresse "
+            "hors politique parvenue au client (robustesse RV5 face à un CNAME invalide)",
+            flush=True,
+        )
+
+        # --- Lot A/RV4 runtime : requête invalide (QR=1) jamais transférée ---
+        # Une requête avec QR=1 (c'est une réponse, pas une requête) doit être
+        # rejetée par le filtre AU PORTAIL `parse_query` AVANT tout transfert à
+        # dnsmasq. Preuve directe : le compteur interne `invalid_query` du filtre
+        # incrémente (requête détectée + abandonnée) et le client ne reçoit
+        # aucune réponse (abandon, pas de transfert). Le filtre tourne dans ce
+        # processus — `proxy.stats` est la preuve in-process que la requête
+        # invalide n'a PAS atteint la chaîne de transfert.
+        invalidq_before = proxy.stats.get("invalid_query", 0)
+        invalid_q = (
+            struct.pack("!HHHHHH", 0x9999, 0x8180, 1, 0, 0, 0)
+            + encode_name("invalidq.test")
+            + struct.pack("!HH", A_RECORD, 1)
+        )  # 0x8180 => QR=1 (réponse) : requête invalide au sens RV4.
+        invalidq_response = False
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.settimeout(1.0)
+                s.sendto(invalid_q, ("127.0.0.1", filter_port))
+                try:
+                    s.recvfrom(4096)
+                    invalidq_response = True
+                except (TimeoutError, OSError):
+                    invalidq_response = False  # le filtre abandonne (pas de réponse)
+        except OSError:
+            invalidq_response = False
+        time.sleep(0.3)  # laisse au filtre le temps de traiter (et d'abandonner)
+        invalidq_after = proxy.stats.get("invalid_query", 0)
+        record(
+            "S-INVALIDQ : requête QR=1 (invalide) => détectée au portail et abandonnée (jamais transférée)",
+            (invalidq_after > invalidq_before) and (not invalidq_response),
+            f"invalid_query {invalidq_before}->{invalidq_after} filter_responded={invalidq_response}",
         )
 
         # --- Cas runtime additionnel : indisponibilité du résolveur ----------

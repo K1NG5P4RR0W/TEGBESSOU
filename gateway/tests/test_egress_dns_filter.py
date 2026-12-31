@@ -21,6 +21,7 @@ from app.security.egress_dns_filter import (
     TYPE_AAAA,
     TYPE_CNAME,
     TYPE_OPT,
+    DnsMalformed,
     FilterDecision,
     FragmentAuthorizer,
     build_refused,
@@ -454,7 +455,10 @@ def test_unreadable_cname_target_refused(authorizer: FragmentAuthorizer) -> None
     resp = build_response("chain-full-bad.test", TYPE_A, [broken_cname])
     decision = filter_response(resp, authorizer)
     assert decision.forward is False
-    assert decision.reason in ("cname_target_unreadable", "response_parse_error")
+    # Lot B/RV5 : un pointeur de compression hors limites est désormais classé
+    # en malformation structurelle (plus précis que l'ancien « illisible ») ;
+    # la propriété de sécurité (refus) est inchangée.
+    assert decision.reason.startswith("cname_target_malformed")
 
 
 # --- EDNS / enregistrements supplémentaires --------------------------------
@@ -827,3 +831,230 @@ def test_malformed_with_authorized_records_refused(authorizer: FragmentAuthorize
     )
     truncated = full[: len(full) - 2]
     assert filter_response(truncated, authorizer).forward is False
+
+
+# ===========================================================================
+# Helpers — requêtes brutes (Lot A/RV4)
+# ===========================================================================
+
+
+def _raw_query(
+    qid: int = 0x1234,
+    qr: int = 0,
+    opcode: int = 0,
+    rd: int = 1,
+    qdcount: int = 1,
+    ancount: int = 0,
+    nscount: int = 0,
+    arcount: int = 0,
+    qname: str = "target.test",
+    qtype: int = TYPE_A,
+    qclass: int = 1,
+    qname_bytes: bytes | None = None,
+    extra: bytes = b"",
+) -> bytes:
+    flags = (qr << 15) | (opcode << 11) | (0x0100 if rd else 0)
+    header = struct.pack("!HHHHHH", qid, flags, qdcount, ancount, nscount, arcount)
+    if qdcount == 0:
+        return header + extra
+    qn = qname_bytes if qname_bytes is not None else encode_name(qname)
+    return header + qn + struct.pack("!HH", qtype, qclass) + extra
+
+
+# ===========================================================================
+# Lot A / S6-RV4 — validation stricte des requêtes
+# ===========================================================================
+
+
+def test_valid_query_parses() -> None:
+    info = parse_query(_raw_query(qname="target.test", qtype=TYPE_AAAA, qid=0x42))
+    assert info.qid == 0x42
+    assert info.qname == "target.test"
+    assert info.qtype == TYPE_AAAA
+    assert info.qclass == 1
+    assert info.opcode == 0
+
+
+def test_query_qr_set_is_rejected() -> None:
+    # RV4 : QR=1 dans une « requête » => c'est une réponse, doit être refusée.
+    with pytest.raises(DnsMalformed):
+        parse_query(_raw_query(qr=1))
+
+
+@pytest.mark.parametrize("opcode", [1, 2, 4, 5, 15])
+def test_query_unsupported_opcode_rejected(opcode: int) -> None:
+    # RV4 : seul l'opcode « standard query » (0) est supporté ; IQUERY/STATUS/
+    # NOTIFY/UPDATE/etc. volontairement non supportés => refus.
+    with pytest.raises(DnsMalformed):
+        parse_query(_raw_query(opcode=opcode))
+
+
+def test_query_qdcount_zero_rejected() -> None:
+    with pytest.raises(DnsMalformed):
+        parse_query(_raw_query(qdcount=0))
+
+
+def test_query_qdcount_multiple_rejected() -> None:
+    with pytest.raises(DnsMalformed):
+        parse_query(_raw_query(qdcount=2))
+
+
+def test_query_with_answer_section_rejected() -> None:
+    # RV4 : une requête ne porte pas de section answer.
+    with pytest.raises(DnsMalformed):
+        parse_query(
+            _raw_query(
+                ancount=1,
+                extra=_raw_record("target.test", TYPE_A, _a_rdata(IP_TARGET)),
+            )
+        )
+
+
+def test_query_with_authority_section_rejected() -> None:
+    with pytest.raises(DnsMalformed):
+        parse_query(_raw_query(nscount=1))
+
+
+def test_query_pointer_in_qname_rejected() -> None:
+    # RV4 / RFC 1035 : pointeur de compression en QNAME => interdit en requête.
+    with pytest.raises(DnsMalformed):
+        parse_query(_raw_query(qname_bytes=b"\xc0\x0c" + struct.pack("!HH", TYPE_A, 1)))
+
+
+def test_query_residual_data_rejected() -> None:
+    with pytest.raises(DnsMalformed):
+        parse_query(_raw_query(extra=b"\x00\x00\x00"))
+
+
+def test_query_qtype_zero_rejected() -> None:
+    with pytest.raises(DnsMalformed):
+        parse_query(_raw_query(qtype=0))
+
+
+def test_query_qclass_non_in_rejected() -> None:
+    # RV4 : seule la classe IN (1) est supportée.
+    with pytest.raises(DnsMalformed):
+        parse_query(_raw_query(qclass=3))
+
+
+def test_query_edns_opt_accepted() -> None:
+    # RV4 : requête EDNS0 valide (arcount=1, OPT type 41) => ACCEPTÉE
+    # (ne pas rejeter arbitrairement une requête valide — dig/dnsx envoient EDNS).
+    opt = encode_name("") + struct.pack("!HHIH", TYPE_OPT, 512, 0, 0)
+    info = parse_query(_raw_query(arcount=1, extra=opt))  # ne doit pas lever
+    assert info.qname == "target.test"
+    assert info.qtype == TYPE_A
+
+
+def test_query_any_type_accepted() -> None:
+    # dig ANY (QTYPE=255, QCLASS=IN) => requête valide, acceptée (filtre
+    # agnostique du QTYPE — le filtrage des réponses est par nom, DEC-014).
+    info = parse_query(_raw_query(qtype=255))
+    assert info.qtype == 255
+
+
+# ===========================================================================
+# Lot B / S6-RV5 — distinction troncature légitime / malformation structurelle
+# ===========================================================================
+
+
+def test_malformed_response_with_tc_refused(authorizer: FragmentAuthorizer) -> None:
+    # RV5 CŒUR : réponse structurellement MALFORMÉE + TC positionné => REFUSED.
+    # Une malformation n'est jamais une troncature légitime (RDLENGTH A != 4).
+    resp = build_multi_response(
+        "target.test",
+        TYPE_A,
+        answers=[_raw_record("target.test", TYPE_A, b"\x01\x02\x03\x04\x05")],
+        tc=True,
+    )
+    decision = filter_response(resp, authorizer)
+    assert decision.forward is False
+    assert decision.reason.startswith("response_malformed")
+
+
+def test_truly_truncated_with_tc_forwarded(authorizer: FragmentAuthorizer) -> None:
+    # Troncature LÉGITIME (données épuisées en cours de section) + TC =>
+    # transfert avec TC préservé (reprise TCP) — enregistrements visibles
+    # (tous target.test, autorisés).
+    recs = [_raw_record("target.test", TYPE_A, _a_rdata(f"93.184.216.{i}")) for i in range(10, 40)]
+    full = build_multi_response("target.test", TYPE_A, answers=recs, tc=True)
+    truncated = full[: len(full) - 20]  # coupe en cours de section answer
+    decision = filter_response(truncated, authorizer)
+    assert decision.forward is True
+    assert decision.reason == "ok_tc_preserved"
+
+
+def test_truncated_without_tc_refused(authorizer: FragmentAuthorizer) -> None:
+    # Troncature SANS TC => malformée => refus.
+    recs = [_raw_record("target.test", TYPE_A, _a_rdata(f"93.184.216.{i}")) for i in range(10, 40)]
+    full = build_multi_response("target.test", TYPE_A, answers=recs)
+    truncated = full[: len(full) - 20]
+    decision = filter_response(truncated, authorizer)
+    assert decision.forward is False
+    assert decision.reason == "truncated_without_tc"
+
+
+def test_cname_rdlength_residual_refused(authorizer: FragmentAuthorizer) -> None:
+    # RV5 : CNAME dont le RDLENGTH ne correspond pas au nom décodé (octets
+    # résiduels dans le RDATA) => refus. Cible AUTorisée pour isoler le
+    # contrôle résiduel (ce n'est pas l'autorisation qui refuse).
+    target_enc = encode_name("target.test")
+    rdata = target_enc + b"\x00" * 7  # 7 octets résiduels après le nom décodé
+    rec = (
+        encode_name("chain-full-ok.test")
+        + struct.pack("!HHIH", TYPE_CNAME, 1, 30, len(rdata))
+        + rdata
+    )
+    resp = build_multi_response("chain-full-ok.test", TYPE_A, answers=[rec])
+    decision = filter_response(resp, authorizer)
+    assert decision.forward is False
+    assert decision.reason == "cname_rdata_residual"
+
+
+def test_cname_valid_rdlength_authorized_forwards(authorizer: FragmentAuthorizer) -> None:
+    # CNAME valide (RDLENGTH == nom décodé exactement) vers cible autorisée
+    # => transfert (non-régression du cas légitime).
+    rec = _raw_record("chain-full-ok.test", TYPE_CNAME, encode_name("target.test"))
+    resp = build_multi_response(
+        "chain-full-ok.test",
+        TYPE_A,
+        answers=[rec, _raw_record("target.test", TYPE_A, _a_rdata(IP_TARGET))],
+    )
+    assert filter_response(resp, authorizer).forward is True
+
+
+def test_malformed_cname_pointer_with_tc_refused(authorizer: FragmentAuthorizer) -> None:
+    # RV5 : CNAME à pointeur cassé (structurellement malformé) + TC => refus.
+    broken = (
+        encode_name("chain-full-bad.test")
+        + struct.pack("!HHIH", TYPE_CNAME, 1, 30, 2)
+        + b"\xc0\xff"
+    )
+    resp = build_multi_response("chain-full-bad.test", TYPE_A, answers=[broken], tc=True)
+    decision = filter_response(resp, authorizer)
+    assert decision.forward is False
+    assert decision.reason.startswith("cname_target_malformed")
+
+
+def test_negative_rcode_cname_regression(authorizer: FragmentAuthorizer) -> None:
+    # Régression S6-RV1 : réponse négative + CNAME hors politique => refus
+    # (le contrôle CNAME est indépendant du RCODE).
+    resp = build_multi_response(
+        "chain-full-bad.test",
+        TYPE_A,
+        answers=[_raw_record("chain-full-bad.test", TYPE_CNAME, encode_name("outside.test"))],
+        rcode=3,
+    )
+    decision = filter_response(resp, authorizer)
+    assert decision.forward is False
+    assert "cname_target_not_authorized" in decision.reason
+
+
+def test_normal_authorized_response_non_regression(authorizer: FragmentAuthorizer) -> None:
+    # Non-régression : réponse normale autorisée => transfert.
+    resp = build_multi_response(
+        "target.test", TYPE_A, answers=[_raw_record("target.test", TYPE_A, _a_rdata(IP_TARGET))]
+    )
+    decision = filter_response(resp, authorizer)
+    assert decision.forward is True
+    assert decision.reason == "ok"
