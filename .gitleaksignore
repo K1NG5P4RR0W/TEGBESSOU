@@ -53,3 +53,10 @@ gateway/tests/test_egress_watcher.py:generic-api-key:497
 gateway/tests/test_egress_watcher.py:generic-api-key:506
 gateway/tests/test_egress_watcher.py:generic-api-key:523
 gateway/tests/test_egress_watcher.py:generic-api-key:536
+gateway/tests/test_egress_cycle_v1e2.py:generic-api-key:138
+gateway/tests/test_egress_cycle_v1e2.py:generic-api-key:165
+gateway/tests/test_egress_cycle_v1e2.py:generic-api-key:190
+gateway/tests/test_egress_cycle_v1e2.py:generic-api-key:216
+gateway/tests/test_egress_cycle_v1e2.py:generic-api-key:239
+gateway/tests/test_egress_cycle_v1e2.py:generic-api-key:263
+gateway/tests/test_egress_cycle_v1e2.py:generic-api-key:546

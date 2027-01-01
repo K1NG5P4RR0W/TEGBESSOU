@@ -59,6 +59,10 @@ from app.modules.recon_m1_osint import OSINTModule
 from app.modules.recon_m2_subdomains import SubdomainModule
 from app.security.agent_permissions import AgentPermissionError, AgentPermissions
 from app.security.egress_lock import fencing_current, log_fencing_refusal
+from app.security.egress_policy_activation import (
+    check_policy_activation,
+    valid_policy_context,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -248,6 +252,7 @@ async def _run_subprocess(
     fencing: dict[str, Any] | None = None,
     *,
     requires_network: bool = True,
+    policy_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Exécute une commande (args typés) et renvoie un résultat normalisé.
 
@@ -303,6 +308,44 @@ async def _run_subprocess(
             "duration_ms": 0,
             "error": f"{reason}: fencing Egress absent, invalide ou périmé avant exécution",
         }
+
+    # P1a.5.3 §9.4 (C3) — sonde complémentaire du worker : un job réseau
+    # porteur d'un contexte de tâche de politique doit voir la clé
+    # informative d'activation (posée par la Gateway APRÈS accusé watcher)
+    # et ses champs cohérents avec le contexte et le fencing. La clé n'est
+    # JAMAIS une autorité (la politique signée + le fencing Redis font
+    # foi) : son absence refuse (fail-closed), comme son incohérence. Un
+    # job SANS contexte de politique (harnais/chemin legacy) conserve le
+    # comportement fencing seul de DEC-013 — limite documentée.
+    if requires_network and policy_context is not None:
+        if valid_policy_context(policy_context):
+            _policy_ok, policy_reason = await check_policy_activation(
+                redis, fencing=fencing, policy_context=policy_context
+            )
+        else:
+            _policy_ok, policy_reason = False, "policy_context_mismatch"
+        if not _policy_ok:
+            log_fencing_refusal(
+                logger,
+                component="worker._run_subprocess",
+                engagement_id=(
+                    fencing.get("engagement_id") if isinstance(fencing, dict) else None
+                ),
+                epoch=_fencing_epoch(fencing),
+                task_id=job_id,
+                reason=policy_reason or "policy_probe_failed",
+            )
+            return {
+                "status": "failed",
+                "stdout": "",
+                "exit_code": None,
+                "duration_ms": int((time.monotonic() - start) * 1000),
+                "error": (
+                    f"{policy_reason}: activation de la politique Egress non "
+                    "confirmée ou contexte incohérent avant exécution "
+                    "(fail-closed, P1a.5.3 §9.4)"
+                ),
+            }
 
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -380,6 +423,7 @@ async def run_noop(
     args: list[str],
     timeout_seconds: float = 5.0,
     fencing: dict[str, Any] | None = None,
+    policy_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """E1 : commande locale triviale et sûre, aucun réseau externe.
 
@@ -395,7 +439,12 @@ async def run_noop(
             ctx.get("job_id"),
         )
     return await _run_subprocess(
-        ctx, args, timeout_seconds, fencing, requires_network=requires_network
+        ctx,
+        args,
+        timeout_seconds,
+        fencing,
+        requires_network=requires_network,
+        policy_context=policy_context,
     )
 
 
@@ -404,15 +453,19 @@ async def run_tool(
     args: list[str],
     timeout_seconds: float = 60.0,
     fencing: dict[str, Any] | None = None,
+    policy_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Sous-job d'outil générique (B5.2.1.7) : argv produit par un wrapper M1/M2.
 
     Même surveillance que les autres fonctions (annulation + fencing +
     kill switch, coupure du groupe de processus). L'autorisation de
     l'outil/cible a été revérifiée par `WorkerToolAdapter` à l'enqueue
-    et par le parent avant exécution.
+    et par le parent avant exécution. P1a.5.3 : le contexte de politique
+    du parent est hérité et revérifié (§9.4) avant tout processus réseau.
     """
-    return await _run_subprocess(ctx, args, timeout_seconds, fencing)
+    return await _run_subprocess(
+        ctx, args, timeout_seconds, fencing, policy_context=policy_context
+    )
 
 
 async def run_subfinder(
@@ -420,6 +473,7 @@ async def run_subfinder(
     args: list[str],
     timeout_seconds: float = 60.0,
     fencing: dict[str, Any] | None = None,
+    policy_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """E3b : exécute la commande produite par `SubfinderWrapper.build_args`.
 
@@ -427,7 +481,9 @@ async def run_subfinder(
     (JSON lines) est renvoyée telle quelle ; c'est la gateway qui la parse
     (`SubfinderWrapper.parse`) et persiste les sous-domaines découverts.
     """
-    return await _run_subprocess(ctx, args, timeout_seconds, fencing)
+    return await _run_subprocess(
+        ctx, args, timeout_seconds, fencing, policy_context=policy_context
+    )
 
 
 async def run_httpx(
@@ -435,6 +491,7 @@ async def run_httpx(
     args: list[str],
     timeout_seconds: float = 60.0,
     fencing: dict[str, Any] | None = None,
+    policy_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """E3 final : exécute la commande produite par `HttpxWrapper.build_args`.
 
@@ -444,7 +501,9 @@ async def run_httpx(
     renvoyée telle quelle, c'est la gateway qui la parse (`HttpxWrapper.parse`)
     et persiste les hôtes vivants.
     """
-    return await _run_subprocess(ctx, args, timeout_seconds, fencing)
+    return await _run_subprocess(
+        ctx, args, timeout_seconds, fencing, policy_context=policy_context
+    )
 
 
 async def run_agent_task(
@@ -657,6 +716,40 @@ async def run_agent_task(
             task.id,
         )
 
+    # 8bis-bis. Sonde de cohérence de politique (P1a.5.3 §9.4, C3) : une
+    # tâche réseau classée porteur d'un contexte de politique (stampé par
+    # le PhaseRunner après accusé d'activation) doit voir la clé
+    # informative correspondante, cohérente avec son contexte et son
+    # fencing. La clé n'est jamais une autorité ; son absence ou son
+    # incohérence refusent AVANT toute exécution de module (fail-closed).
+    # Un job sans contexte de politique conserve le comportement fencing
+    # seul de DEC-013 (limite documentée : harnais/chemin legacy).
+    policy_context = task.input.get("egress_policy")
+    if agent_requires_network and policy_context is not None:
+        if valid_policy_context(policy_context):
+            _policy_ok, policy_reason = await check_policy_activation(
+                redis, fencing=fencing, policy_context=policy_context
+            )
+        else:
+            _policy_ok, policy_reason = False, "policy_context_mismatch"
+        if not _policy_ok:
+            log_fencing_refusal(
+                logger,
+                component="worker.run_agent_task",
+                engagement_id=task.engagement_id,
+                epoch=_fencing_epoch(fencing),
+                task_id=task.id,
+                reason=policy_reason or "policy_probe_failed",
+            )
+            return _agent_result_error(
+                task_id,
+                task.agent_id,
+                task.engagement_id,
+                f"{policy_reason}: activation de la politique Egress non confirmée "
+                "ou contexte incohérent — exécution refusée (fail-closed, P1a.5.3)",
+                AgentResultStatus.KILLED,
+            )
+
     # 9. Gate local adossé aux permissions du parent (déjà autorisées par la
     # Gateway) : les modules exigent un gate pour chaque outil ; celui-ci
     # revérifie engagement/cible/outil contre les permissions du contexte
@@ -701,6 +794,11 @@ async def run_agent_task(
             fencing=fencing if isinstance(fencing, dict) else None,
             parent_task_id=task.id,
             engagement_id=task.engagement_id,
+            # P1a.5.3 §9.4 : les sous-jobs héritent du contexte de politique
+            # du parent (fencing déjà hérité) — revérifié à chaque enqueue.
+            policy_context=(
+                policy_context if isinstance(policy_context, dict) else None
+            ),
         )
 
         # Instancier le module selon module_id

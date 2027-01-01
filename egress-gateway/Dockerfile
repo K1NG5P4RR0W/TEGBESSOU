@@ -8,7 +8,7 @@ FROM nginx:1.27-alpine
 RUN apk add --no-cache nftables dnsmasq ulogd ulogd-json bash \
         python3 py3-cryptography py3-pydantic iproute2 \
     && rm -f /etc/nginx/conf.d/default.conf \
-    && mkdir -p /etc/dnsmasq.d /etc/egress/keys /etc/egress/dynamic
+    && mkdir -p /etc/dnsmasq.d /etc/egress/keys /etc/egress/dynamic /etc/egress/receipts
 
 # Contexte de build = racine du dépôt (voir en bas pour le watcher).
 COPY egress-gateway/nginx.conf /etc/egress/nginx.conf

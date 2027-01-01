@@ -96,6 +96,7 @@ class WorkerToolAdapter(ExecutionAdapter):
         parent_task_id: uuid.UUID,
         engagement_id: uuid.UUID,
         pool: Any = None,
+        policy_context: dict[str, Any] | None = None,
     ) -> None:
         self._redis_settings = redis_settings
         self._permissions = permissions
@@ -103,6 +104,9 @@ class WorkerToolAdapter(ExecutionAdapter):
         self._parent_task_id = parent_task_id
         self._engagement_id = engagement_id
         self._pool = pool
+        # P1a.5.3 §9.4 : contexte de politique hérité du parent — propagé
+        # aux sous-jobs (revérifiés côté worker avant tout processus réseau).
+        self._policy_context = policy_context
 
     async def _get_pool(self) -> Any:
         if self._pool is None:
@@ -181,6 +185,7 @@ class WorkerToolAdapter(ExecutionAdapter):
             args,
             spec.timeout_seconds,
             self._fencing,
+            self._policy_context,
             _job_id=str(job_id),
         )
         return job_id

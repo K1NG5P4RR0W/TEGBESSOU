@@ -149,11 +149,16 @@ fi
 
 # Watcher Egress (B5.2.1.4/.8) : lecture seule sur le volume dynamique,
 # écriture des maps dans /etc/nginx/generated (consommées par nginx).
+# Accusés d'activation (P1a.5.3, conception §9.2) : volume partagé écrit
+# côté sas, lu en lecture seule par la Gateway — preuve horodatée liant
+# version + contenu au résultat effectif (jamais une autorité).
 WATCHER_PID=""
 if [ "${EGRESS_WATCHER_ENABLED:-0}" = "1" ]; then
+    mkdir -p /etc/egress/receipts
     python3 -m app.security.egress_watcher \
         --policy-dir /etc/egress/dynamic \
         --state-dir /etc/nginx/generated \
+        --receipts-dir /etc/egress/receipts \
         --public-key "${EGRESS_POLICY_PUBLIC_KEY_PATH:-/etc/egress/keys/egress-policy.pub}" &
     WATCHER_PID=$!
     echo "[egress-gateway] watcher Egress démarré (pid $WATCHER_PID)"

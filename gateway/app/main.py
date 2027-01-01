@@ -20,6 +20,7 @@ from sqlalchemy import text
 from app.api.admin import router as admin_router
 from app.api.auth import router as auth_router
 from app.api.engagements import router as engagements_router
+from app.api.runs import egress_router as runs_egress_router
 from app.api.runs import router as runs_router
 from app.api.tasks import router as tasks_router
 from app.api.users import router as users_router
@@ -31,6 +32,7 @@ from app.core.redis_client import make_redis
 from app.execution.composition import RunDriverFactory, make_run_adapter
 from app.security.audit import append_audit
 from app.security.egress_lock import EgressLock
+from app.services.egress_policy_cycle import build_egress_policy_cycle
 
 logger = logging.getLogger(__name__)
 
@@ -149,12 +151,27 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     app.state.egress_lock = EgressLock(app.state.redis, on_event=_audit_lock_event)
     app.state.run_adapter = make_run_adapter()
+    # Cycle Egress de production (P1a.5.3 / V1-E2) : câblé UNIQUEMENT en
+    # mode dynamique explicitement déclaré et provisionné (clé privée,
+    # volumes politiques/accusés, sources OSINT). `None` ailleurs :
+    # comportement historique, garde S4.1/S5 R1 intacte. L'instance est
+    # partagée par processus (une seule, jamais recréée par requête).
+    app.state.egress_cycle = build_egress_policy_cycle(
+        sessionmaker=sessionmaker,
+        redis=app.state.redis,
+        lock=app.state.egress_lock,
+    )
     app.state.run_driver_factory = RunDriverFactory(
         sessionmaker,
         app.state.run_adapter,
         egress_lock=app.state.egress_lock,
         control_lock=control_lock,
+        egress_cycle=app.state.egress_cycle,
     )
+    # Baux Egress rétenu pour incident de révocation (A4 §10.3) : watchdog
+    # vivant, récupération contrôlée via revoke-retry (opérateur) ou
+    # réconciliateur (P1a.5.4). Jamais de libération sans preuve.
+    app.state.retained_egress_leases = {}
     app.state.run_tasks = {}
     try:
         yield
@@ -187,6 +204,7 @@ app.include_router(admin_router)
 app.include_router(engagements_router)
 app.include_router(tasks_router)
 app.include_router(runs_router)
+app.include_router(runs_egress_router)
 
 
 @app.get("/health")

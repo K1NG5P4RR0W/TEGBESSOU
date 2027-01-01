@@ -39,6 +39,43 @@ class Settings(BaseSettings):
         default="", validation_alias="EGRESS_POLICY_PRIVATE_KEY_PATH"
     )
 
+    # Volume partagé des accusés d'activation Egress (P1a.5.3, conception
+    # §9.2) : Egress écrit, Gateway lit (miroir du volume politique).
+    # Vide/absent/inaccessible => le cycle de politique refuse de confirmer
+    # une activation (fail-closed : pas d'accusé = activation incertaine).
+    egress_receipts_dir: str = Field(
+        default="/etc/egress/receipts", validation_alias="EGRESS_RECEIPTS_DIR"
+    )
+
+    # Volume partagé des politiques Egress (DEC-010 §B) : la Gateway y est
+    # seule écrivaine (montage rw), le sas en lecture seule.
+    egress_policy_dir: str = Field(
+        default="/etc/egress/dynamic", validation_alias="EGRESS_POLICY_DIR"
+    )
+
+    # Liste curée des sources OSINT approuvées (allowlist B) lue par le
+    # générateur de politiques — lecture seule, jamais écrite (DEC-010).
+    egress_osint_allowlist_path: str = Field(
+        default="/etc/egress/policy/allowlist-osint.conf",
+        validation_alias="EGRESS_OSINT_ALLOWLIST_PATH",
+    )
+
+    # TTL des politiques Egress publiées par le cycle de production (P1a.5.3,
+    # arbitrage D-02 : durée liée au run + marge technique, dans les limites
+    # DEC-010 MAX_POLICY_TTL = 7 jours). Valeur fixée par V1-E2 : 1 h par
+    # défaut — bornée par run, renouvelée par run suivant ; jamais un TTL
+    # éternel ni dérivé d'une clé éphémère. Plafonnée à MAX_POLICY_TTL.
+    egress_policy_ttl_seconds: int = Field(
+        default=3600, validation_alias="EGRESS_POLICY_TTL_SECONDS", ge=1
+    )
+
+    # Timeout borné de confirmation d'activation par accusé (§9.3) et de
+    # confirmation de désactivation/révocation (§10.2). Dépassement =
+    # échec fermé (run failed / incident de révocation), jamais ouverture.
+    egress_activation_timeout_seconds: float = Field(
+        default=30.0, validation_alias="EGRESS_ACTIVATION_TIMEOUT_SECONDS", gt=0
+    )
+
     # Mode Egress effectif côté Gateway (miroir de la variable compose
     # EGRESS_DYNAMIC, source de vérité unique — conception P1a.5.0 §12.2/C6).
     # Défaut False = statique, fail-closed : un lancement de phase contenant
@@ -134,13 +171,22 @@ def egress_dynamic_enabled() -> bool:
     return bool(settings.egress_dynamic)
 
 
-# Garde réseau prioritaire (P1a.5.2-S4.1 §4, S5/R1) : le cycle complet de
-# politique Egress (publication signée sous bail, accusé watcher, sonde
-# Worker, révocation — P1a.5.3) n'est PAS intégré au parcours production :
-# aucun hook `egress_policy_activate/probe/revoke` n'est câblé par la
-# composition. Tant que ce cycle est absent, AUCUN module classé réseau
-# (`ModuleSpec.requires_network`, fail-closed) ne peut atteindre le Worker,
-# ni via la Run API, ni via PhaseRunner (réassertion au point d'exécution,
-# S5/R1). La canonicalisation `EGRESS_DYNAMIC` (R3) ne prouve aucune
-# disponibilité du cycle et ne lève pas cette garde.
+# Garde réseau prioritaire (P1a.5.2-S4.1 §4, S5/R1 ; mise à jour V1-E2) :
+# le cycle complet de politique Egress (publication signée sous bail,
+# accusé watcher, sonde Worker, révocation — P1a.5.3) est CÂBLÉ par la
+# composition de production (V1-E2) uniquement en mode dynamique
+# explicitement déclaré (`EGRESS_DYNAMIC=1` canonique) et provisionné
+# (clé privée Ed25519, volumes politiques/accusés, sources OSINT) —
+# `app.services.egress_policy_cycle.build_egress_policy_cycle` retourne
+# alors les hooks `egress_policy_activate/probe/revoke` du PhaseRunner.
+#
+# CE FLAG RESTE `False` : il marque la DISPONIBILITÉ VALIDÉE du cycle
+# (parcours Run API/PhaseRunner sans condition de mode). Son flip est la
+# dernière opération du lot V1-E2, après revue indépendante et preuve
+# complète (programme PROGRAMME_V1_RECON_EGRESS §V1-E2) — il n'est PAS
+# levé par le simple câblage, ni par la canonicalisation `EGRESS_DYNAMIC`
+# (R3). Tant qu'il est False ET que le cycle n'est pas câblé pour ce
+# Gateway, AUCUN module classé réseau (`ModuleSpec.requires_network`,
+# fail-closed) n'atteint le Worker (gardes S4.1/S5 R1) ; en mode statique,
+# le refus réseau C6 s'applique toujours.
 EGRESS_POLICY_CYCLE_AVAILABLE = False

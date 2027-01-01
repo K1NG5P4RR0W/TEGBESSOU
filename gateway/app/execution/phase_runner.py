@@ -135,8 +135,13 @@ class PhaseRunner:
         egress_lock: EgressLock | None = None,
         egress_lease: LockLease | None = None,
         egress_lock_lease_ms: int = 30_000,
-        egress_policy_activate: Callable[[uuid.UUID, Any], Awaitable[None]] | None = None,
-        egress_policy_revoke: Callable[[uuid.UUID, Any], Awaitable[None]] | None = None,
+        # P1a.5.3 : activate peut retourner un contexte de tâche (dict
+        # {engagement_id, policy_version, content_hash, epoch}) stampé sur
+        # les AgentTask réseau ; revoke retourne True (désactivation prouvée
+        # par accusé) / False (non prouvée => rétention du verrou, A4) /
+        # None (hook legacy sans accusé — comportement historique).
+        egress_policy_activate: Callable[[uuid.UUID, Any], Awaitable[Any]] | None = None,
+        egress_policy_revoke: Callable[[uuid.UUID, Any], Awaitable[bool | None]] | None = None,
         egress_policy_probe: Callable[[], Awaitable[bool]] | None = None,
         egress_policy_activation_timeout_seconds: float = 30.0,
         control_lock: GatewayControlLock | None = None,
@@ -190,6 +195,44 @@ class PhaseRunner:
             egress_policy_activate is not None
         )
         self._active_lease_handle: EgressLeaseHandle | None = None
+        # Contexte de tâche Egress courant (P1a.5.3 §9.4) : stampé sur les
+        # AgentTask réseau quand le cycle a confirmé une activation par
+        # accusé. None = pas de contexte (harnais/chemin legacy).
+        self._policy_context: dict[str, Any] | None = None
+        # Bail rétenu (A4 §10.3) : révocation non prouvée en fin de run,
+        # verrou CONSERVÉ (watchdog vivant) en attente de récupération
+        # contrôlée (revoke-retry opérateur / réconciliateur P1a.5.4).
+        self._retained_lease_handle: EgressLeaseHandle | None = None
+
+    async def _activate_policy(self, engagement_id: uuid.UUID, lease: Any) -> None:
+        """Appel du hook d'activation + mémorisation du contexte de tâche
+        retourné (P1a.5.3 §9.4). Un hook legacy retournant None laisse le
+        contexte vide (pas de sonde politique côté worker — limite
+        documentée, le chemin de production stroke toujours le contexte)."""
+        context = await self._egress_policy_activate(engagement_id, lease)  # type: ignore[misc]
+        if isinstance(context, dict):
+            self._policy_context = dict(context)
+
+    async def _revoke_quietly(self, engagement_id: uuid.UUID, lease: Any) -> None:
+        """Révocation en fin de run sans jamais masquer le résultat : le
+        contrat P1a.5.3 (True/False) est journalisé ; la persistance de
+        l'état de révocation (confirmé/incident) relève du hook/cycle."""
+        if self._egress_policy_revoke is None:
+            return
+        try:
+            confirmed = await self._egress_policy_revoke(engagement_id, lease)
+            if confirmed is False:
+                logger.error(
+                    "egress.policy.revocation_unconfirmed engagement=%s — "
+                    "l'état de révocation persisté gate la libération (A4)",
+                    engagement_id,
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "révocation Egress en fin de run échouée (engagement=%s) : %s",
+                engagement_id,
+                exc,
+            )
 
     def _assert_control_held(self) -> None:
         """Autorité Gateway effective avant tout effet sensible (S5/§7.4)."""
@@ -313,17 +356,48 @@ class PhaseRunner:
             # libération (le handle appartient à la tâche de pilotage).
             # Le fencing est porté par _active_lease_handle et revérifié
             # avant chaque module via _assert_egress_lease_current.
+            # P1a.5.3 : quand le cycle de politique est câblé (hooks
+            # injectés par la composition), il court SOUS ce bail —
+            # publication signée + accusé watcher avant le premier module,
+            # révocation prouvée avant la fin. La libération du verrou
+            # reste la responsabilité du pilote de la Run API, qui gate
+            # sur l'état de révocation persisté (A4/M9).
             self._active_lease_handle = EgressLeaseHandle(lease=self._egress_lease)
+            activate_attempted = False
+            activation_error: Exception | None = None
             try:
-                return await self._run_phase_inner(
-                    engagement_id,
-                    phase_name,
-                    mode=mode,
-                    methodology_version=methodology_version,
-                    run=run,
-                )
+                if self._egress_policy_activate is not None:
+                    activate_attempted = True
+                    try:
+                        await self._activate_policy(engagement_id, self._egress_lease)
+                        await self._await_policy_activation()
+                    except Exception as exc:  # noqa: BLE001 — wrap en refus borné
+                        activation_error = exc
+                if activation_error is None:
+                    try:
+                        return await self._run_phase_inner(
+                            engagement_id,
+                            phase_name,
+                            mode=mode,
+                            methodology_version=methodology_version,
+                            run=run,
+                        )
+                    finally:
+                        if activate_attempted and self._egress_policy_revoke is not None:
+                            await self._revoke_quietly(engagement_id, self._egress_lease)
+                else:
+                    # Échec d'activation : la politique a pu être publiée —
+                    # la révocation est tentée avant tout refus (A4), le
+                    # cycle court-circuite si rien n'a été publié.
+                    if activate_attempted and self._egress_policy_revoke is not None:
+                        await self._revoke_quietly(engagement_id, self._egress_lease)
+                    raise PhaseRunnerError(
+                        f"activation de la politique Egress refusée (fail-closed) : "
+                        f"{activation_error}"
+                    ) from activation_error
             finally:
                 self._active_lease_handle = None
+                self._policy_context = None
         if self._egress_lock is None:
             return await self._run_phase_inner(
                 engagement_id,
@@ -346,40 +420,60 @@ class PhaseRunner:
                 "verrou Egress détenu par un autre engagement, run refusé (séquentialité v1)"
             )
         self._active_lease_handle = handle
-        activated = False
+        activate_attempted = False
+        lease_activation_error: Exception | None = None
         try:
             if self._egress_policy_activate is not None:
+                activate_attempted = True
                 try:
-                    await self._egress_policy_activate(engagement_id, handle.lease)
-                    activated = True
+                    await self._activate_policy(engagement_id, handle.lease)
                     await self._await_policy_activation()
-                except Exception as exc:
-                    raise PhaseRunnerError(
-                        f"activation de la politique Egress refusée (fail-closed) : {exc}"
-                    ) from exc
-            return await self._run_phase_inner(
-                engagement_id,
-                phase_name,
-                mode=mode,
-                methodology_version=methodology_version,
-                run=run,
-            )
+                except Exception as exc:  # noqa: BLE001 — wrap en refus borné
+                    lease_activation_error = exc
+            if lease_activation_error is None:
+                return await self._run_phase_inner(
+                    engagement_id,
+                    phase_name,
+                    mode=mode,
+                    methodology_version=methodology_version,
+                    run=run,
+                )
+            raise PhaseRunnerError(
+                f"activation de la politique Egress refusée (fail-closed) : "
+                f"{lease_activation_error}"
+            ) from lease_activation_error
         finally:
             self._active_lease_handle = None
-            if activated and self._egress_policy_revoke is not None:
+            self._policy_context = None
+            retain_lock = False
+            if activate_attempted and self._egress_policy_revoke is not None:
                 try:
-                    await self._egress_policy_revoke(engagement_id, handle.lease)
+                    confirmed = await self._egress_policy_revoke(engagement_id, handle.lease)
+                    # Contrat P1a.5.3 : True = désactivation prouvée par
+                    # accusé ; False = non prouvée => rétention (A4) ; None =
+                    # hook legacy sans accusé (comportement historique
+                    # préservé pour les harnais).
+                    retain_lock = confirmed is False
                 except Exception as exc:  # noqa: BLE001
-                    # La révocation ne doit jamais masquer le résultat, mais
-                    # son échec est journalisé : la politique reste active
-                    # jusqu'à expiration et bloque l'engagement suivant
-                    # côté watcher (ambigu refusé, jamais de fusion).
+                    # A4 (P1a.5.3) : un échec de révocation n'est JAMAIS un
+                    # succès — le verrou est CONSERVÉ (rétention volontaire
+                    # §10.3) tant que la désactivation n'est pas prouvée.
                     logger.error(
                         "révocation Egress en fin de run échouée (engagement=%s) : %s",
                         engagement_id,
                         exc,
                     )
-            await self._egress_lock.release(handle)
+                    retain_lock = True
+            if retain_lock:
+                logger.error(
+                    "egress.lock.retained engagement=%s epoch=%s — révocation "
+                    "non prouvée, verrou conservé (A4, P1a.5.3)",
+                    engagement_id,
+                    handle.lease.epoch,
+                )
+                self._retained_lease_handle = handle
+            else:
+                await self._egress_lock.release(handle)
 
     async def _await_policy_activation(self) -> None:
         """Attend la confirmation d'activation du sas (probe optionnelle).
@@ -1072,6 +1166,13 @@ class PhaseRunner:
                 "epoch": _handle.lease.epoch,
                 "token": _handle.lease.token,
             }
+        if self._policy_context is not None:
+            # P1a.5.3 §9.4 (C3) : contexte de politique lié à l'activation
+            # confirmée par accusé — le worker revérifie l'existence et la
+            # cohérence de la clé informative avant tout sous-processus
+            # réseau. Jamais une autorité : le fencing et la politique
+            # signée font foi.
+            task_input["egress_policy"] = dict(self._policy_context)
 
         # 3. Construire l'AgentTask finale avec l'ID et context_ref pré-générés
         task = AgentTask(

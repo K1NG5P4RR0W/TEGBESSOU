@@ -50,6 +50,7 @@ from app.execution.module_registry import ModuleRegistryService
 from app.execution.phase_runner import PhaseRunner
 from app.execution.run_driver import RunDriver
 from app.security.egress_lock import EgressLeaseHandle, EgressLock
+from app.services.egress_policy_cycle import EgressPolicyCycle
 
 logger = logging.getLogger(__name__)
 
@@ -62,11 +63,19 @@ def build_phase_runner(
     egress_lease_handle: EgressLeaseHandle | None = None,
     agent_task_gate: object | None = None,
     control_lock: GatewayControlLock | None = None,
+    egress_cycle: EgressPolicyCycle | None = None,
 ) -> PhaseRunner:
     """PhaseRunner d'un run, avec ses dépendances résolues sur la session.
 
     `agent_task_gate` explicite uniquement en test (double de la porte
     d'autorisation) ; en production, le vrai `AgentTaskGate` (DEC-008).
+
+    P1a.5.3 : `egress_cycle` (fabriqué par le lifespan UNIQUEMENT en mode
+    dynamique provisionné) câble les hooks `egress_policy_activate/probe/
+    revoke` du PhaseRunner — publication signée sous bail, accusé watcher,
+    sonde, révocation prouvée. `None` (mode statique, provisionnement
+    incomplet, tests) : comportement historique, gardes S4.1/S5 R1 en
+    vigueur — aucun hook n'est inventé.
     """
     agent_registry = AgentRegistryService(session)
     gate = agent_task_gate
@@ -81,6 +90,15 @@ def build_phase_runner(
         egress_lock=egress_lock,
         egress_lease=egress_lease_handle.lease if egress_lease_handle is not None else None,
         control_lock=control_lock,
+        egress_policy_activate=(
+            egress_cycle.activate_hook if egress_cycle is not None else None
+        ),
+        egress_policy_revoke=(
+            egress_cycle.revoke_hook if egress_cycle is not None else None
+        ),
+        egress_policy_probe=(
+            egress_cycle.probe_hook if egress_cycle is not None else None
+        ),
     )
 
 
@@ -92,6 +110,7 @@ def build_run_driver(
     egress_lease_handle: EgressLeaseHandle | None = None,
     agent_task_gate: object | None = None,
     control_lock: GatewayControlLock | None = None,
+    egress_cycle: EgressPolicyCycle | None = None,
 ) -> RunDriver:
     """RunDriver d'un run : fabrique de PhaseRunner par session dédiée."""
 
@@ -103,6 +122,7 @@ def build_run_driver(
             egress_lease_handle=egress_lease_handle,
             agent_task_gate=agent_task_gate,
             control_lock=control_lock,
+            egress_cycle=egress_cycle,
         )
 
     return RunDriver(sessionmaker, runner_factory)
@@ -124,11 +144,13 @@ class RunDriverFactory:
         *,
         egress_lock: EgressLock | None = None,
         control_lock: GatewayControlLock | None = None,
+        egress_cycle: EgressPolicyCycle | None = None,
     ) -> None:
         self._sessionmaker = sessionmaker
         self._adapter = adapter
         self._egress_lock = egress_lock
         self._control_lock = control_lock
+        self._egress_cycle = egress_cycle
 
     def __call__(self, lease_handle: EgressLeaseHandle | None = None) -> RunDriver:
         return build_run_driver(
@@ -137,6 +159,7 @@ class RunDriverFactory:
             egress_lock=self._egress_lock,
             egress_lease_handle=lease_handle,
             control_lock=self._control_lock,
+            egress_cycle=self._egress_cycle,
         )
 
 

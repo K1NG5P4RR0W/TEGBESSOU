@@ -78,7 +78,12 @@ from app.models.tables import (
     PhaseExecution,
 )
 from app.security.audit import append_audit
-from app.security.egress_lock import EgressLock, EgressLockUnavailable
+from app.security.egress_lock import (
+    EgressLock,
+    EgressLockLostError,
+    EgressLockUnavailable,
+)
+from app.services.egress_policy_cycle import EgressPolicyCycle, RevocationResult
 from app.services.runs import (
     RunConflictError,
     create_run,
@@ -96,25 +101,26 @@ LEASE_MIN_MS = 5000
 LEASE_MAX_MS = 300_000
 LEASE_DEFAULT_MS = 30_000
 
-# Garde réseau prioritaire (mission P1a.5.2-S4.1 §4, revue indépendante S4) :
-# le cycle complet de politique Egress de P1a.5.3 — publication signée sous
-# bail, accusé d'activation du watcher, sonde Worker, révocation en trois
-# temps — n'est PAS intégré au parcours Run API : `composition.py` ne câble
-# aucun des hooks `egress_policy_activate/probe/revoke` du PhaseRunner, et
-# le verrou Egress seul n'ouvre aucune politique. Tant que ce cycle est
-# absent, AUCUN module classé réseau ne peut être lancé via la Run API —
-# quel que soit le mode Egress (`EGRESS_DYNAMIC` accidentellement activé
-# ne contourne pas cette garde) et quelle que soit une politique résiduelle
-# encore présente dans le volume Egress (elle ne prouve ni l'appartenance
-# au run courant, ni le respect de DEC-010 pour ce run-ci). Le sas
-# deny-by-default en mode dynamique n'est pas une preuve suffisante.
-# Seuls les runs dont tous les modules effectifs sont attestés locaux
-# (`ModuleSpec.requires_network is False`, C-R1a) restent lançables.
-# La garde C6 statique (§12.2) est absorbée par celle-ci : quand P1a.5.3
-# câblera le cycle complet, il faudra réintroduire le refus statique.
-# La constante vit dans `app/core/config.py` (source unique partagée avec
-# la réassertion au point d'exécution du PhaseRunner, S5/R1) et reste
-# importée ici sous le même nom.
+# Garde réseau prioritaire (mission P1a.5.2-S4.1 §4, revue indépendante S4 ;
+# mise à jour P1a.5.3/V1-E2) : le cycle complet de politique Egress —
+# publication signée sous bail, accusé d'activation du watcher, sonde
+# Worker, révocation en trois temps — est CÂBLÉ par la composition
+# (`egress_policy_cycle`) UNIQUEMENT en mode dynamique explicitement
+# déclaré et provisionné (clé privée, volumes, sources OSINT). Tant que ce
+# cycle n'est pas disponible pour ce Gateway (flag de validation False et
+# cycle non câblé), AUCUN module classé réseau ne peut être lancé via la
+# Run API — et le mode statique refuse désormais toujours le réseau (garde
+# C6 réintroduite par P1a.5.3). Un `EGRESS_DYNAMIC` accidentel ne
+# licencie rien tant que le cycle n'est pas câblé ; une politique
+# résiduelle dans le volume ne prouve ni l'appartenance au run courant, ni
+# le respect de DEC-010 pour ce run-ci ; le deny-by-default du sas n'est
+# pas une preuve suffisante. Seuls les runs dont tous les modules
+# effectifs sont attestés locaux (`ModuleSpec.requires_network is False`,
+# C-R1a) restent lançables en mode statique.
+# La constante `EGRESS_POLICY_CYCLE_AVAILABLE` vit dans `app/core/config.py`
+# (source unique partagée avec la réassertion au point d'exécution du
+# PhaseRunner, S5/R1) : elle reste `False` — le flip est la dernière
+# opération du lot V1-E2, après revue indépendante (programme PROGRAMME_V1).
 
 
 # --------------------------------------------------------------------------- #
@@ -313,14 +319,38 @@ def _schedule_drive(
             logger.exception("pilotage du run %s échoué hors PhaseRunner", run_id)
         finally:
             if isinstance(lock, EgressLock) and lease_handle is not None:
-                try:
-                    await lock.release(lease_handle)
-                except Exception:  # noqa: BLE001 — bail borné : expiration en dernier ressort
-                    logger.warning(
-                        "libération du verrou Egress du run %s échouée (expiration du bail)",
+                # Gate de libération (A4/M9, P1a.5.3 §8-7/§10.3) : la
+                # libération n'est légitime que si rien n'a été publié
+                # (`not_needed`) OU si la désactivation de la politique est
+                # prouvée par l'accusé watcher (`confirmed`). `pending`,
+                # `failed_incident` ou état illisible => RÉTENTION
+                # volontaire du verrou (watchdog vivant) en attente de
+                # récupération contrôlée (revoke-retry opérateur,
+                # réconciliateur P1a.5.4). Jamais de libération sur une
+                # expiration de bail ou de TTL sans accusé (C1).
+                state, retained_engagement = await _revocation_gate_state(
+                    request, run_id
+                )
+                if state in (None, "not_needed", "confirmed"):
+                    try:
+                        await lock.release(lease_handle)
+                    except Exception:  # noqa: BLE001 — bail borné : expiration en dernier ressort
+                        logger.warning(
+                            "libération du verrou Egress du run %s échouée (expiration du bail)",
+                            run_id,
+                            exc_info=True,
+                        )
+                else:
+                    logger.error(
+                        "egress.lock.retained run=%s etat_revocation=%s — verrou "
+                        "conservé (A4, P1a.5.3) ; récupération via revoke-retry "
+                        "(lead) ou réconciliateur (P1a.5.4)",
                         run_id,
-                        exc_info=True,
+                        state,
                     )
+                    retained = getattr(request.app.state, "retained_egress_leases", None)
+                    if isinstance(retained, dict) and retained_engagement is not None:
+                        retained[str(retained_engagement)] = lease_handle
 
     task = asyncio.create_task(_drive_and_release(), name=f"run-drive-{run_id}")
     tasks = _run_tasks(request)
@@ -343,6 +373,35 @@ async def _get_engagement_or_404(session: AsyncSession, engagement_id: uuid.UUID
     if eng is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="engagement introuvable")
     return eng
+
+
+async def _revocation_gate_state(
+    request: Request, run_id: uuid.UUID
+) -> tuple[str | None, uuid.UUID | None]:
+    """Gate de libération du verrou (A4/M9, P1a.5.3 §10.3).
+
+    Retourne (état de révocation persisté, engagement du run). Une session
+    dédiée courte est utilisée (jamais la session du PhaseRunner). Toute
+    panne de lecture retourne `("unknown", None)` => rétention fail-closed :
+    sans preuve lisible, le verrou n'est jamais libéré.
+    """
+    factory = getattr(request.app.state, "sessionmaker", None)
+    if factory is None:
+        return "unknown", None
+    try:
+        async with factory() as session:
+            run = await session.get(PhaseExecution, run_id)
+            if run is None:
+                return "unknown", None
+            return run.revocation_state, run.engagement_id
+    except Exception:  # noqa: BLE001 — lecture impossible = rétention fail-closed
+        logger.warning(
+            "lecture de l'état de révocation du run %s impossible — "
+            "rétention du verrou (fail-closed)",
+            run_id,
+            exc_info=True,
+        )
+        return "unknown", None
 
 
 async def _release_quietly(lock: EgressLock, handle: Any) -> None:
@@ -528,38 +587,56 @@ async def launch_run(
         registry.filter_by_mode(modules, eng.mode), {**db_overrides, **overrides}
     )
 
-    # Garde réseau prioritaire (S4.1 §4) : classification C-R1a — tout
-    # module effectif non attesté local est réseau ; tant que le cycle
-    # complet de politique Egress (P1a.5.3) n'est pas intégré, ces modules
-    # sont refusés AVANT verrou et création, en mode statique COMME en
-    # mode dynamique (un `EGRESS_DYNAMIC` accidentel, une politique
-    # résiduelle dans le volume ou le deny-by-default du sas ne licencient
-    # aucun trafic pour ce run). La garde C6 statique historique est
-    # absorbée : elle redeviendra la règle quand P1a.5.3 câblera le cycle.
+    # Garde réseau prioritaire (S4.1 §4 + P1a.5.3/V1-E2) : classification
+    # C-R1a — tout module effectif non attesté local est réseau. Deux
+    # refus distincts, tous deux fail-closed et AVANT verrou/création :
+    # - mode statique (`EGRESS_DYNAMIC=0`, défaut) : refus C6 réintroduit
+    #   par P1a.5.3 — le mode statique n'a pas de cycle de politique
+    #   dynamique, aucun module réseau n'y est lançable ;
+    # - mode dynamique déclaré mais cycle complet indisponible (non câblé
+    #   ou non provisionné) : refus historique — un `EGRESS_DYNAMIC`
+    #   accidentel, une politique résiduelle dans le volume ou le
+    #   deny-by-default du sas ne licencient aucun trafic pour ce run.
+    # La disponibilité du cycle vaut `EGRESS_POLICY_CYCLE_AVAILABLE` (flag
+    # de validation, dernier flip après revue indépendante) OU cycle
+    # câblé par la composition (mode dynamique + provisionnement complet —
+    # V1-E2). Le flag reste False : le câblage seul n'est pas une
+    # validation.
     network_modules = [m.id for m in effective if m.requires_network]
-    if network_modules and not EGRESS_POLICY_CYCLE_AVAILABLE:
-        await append_audit(
-            session,
-            action="run.refused_network_egress_unavailable",
-            actor_id=actor.id,
-            engagement_id=engagement_id_value,
-            target=body.phase,
-            params={
-                "modules": network_modules,
-                "egress_mode": "dynamic" if egress_dynamic_enabled() else "static",
-                "reason": "egress_policy_cycle_not_integrated_p1a_5_3",
-            },
-        )
-        await session.commit()
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=(
-                "trafic réseau interdit tant que le cycle complet de politique "
-                "Egress (publication, accusé, sonde, révocation — P1a.5.3) "
-                "n'est pas intégré : phase contenant des modules réseau "
-                "refusée (fail-closed, quel que soit le mode Egress)"
-            ),
-        )
+    if network_modules:
+        _dynamic = egress_dynamic_enabled()
+        _cycle_wired = getattr(request.app.state, "egress_cycle", None) is not None
+        _cycle_allowed = _dynamic and (EGRESS_POLICY_CYCLE_AVAILABLE or _cycle_wired)
+        if not _cycle_allowed:
+            if _dynamic:
+                _reason = "egress_policy_cycle_not_integrated_p1a_5_3"
+                _detail = (
+                    "trafic réseau interdit tant que le cycle complet de politique "
+                    "Egress (publication, accusé, sonde, révocation — P1a.5.3) "
+                    "n'est pas intégré : phase contenant des modules réseau "
+                    "refusée (fail-closed, quel que soit le mode Egress)"
+                )
+            else:
+                _reason = "egress_static_mode_refusal_c6"
+                _detail = (
+                    "mode Egress statique (EGRESS_DYNAMIC=0, défaut fail-closed) : "
+                    "le cycle de politique dynamique n'y est pas actif — phase "
+                    "contenant des modules réseau refusée (garde C6, P1a.5.3)"
+                )
+            await append_audit(
+                session,
+                action="run.refused_network_egress_unavailable",
+                actor_id=actor.id,
+                engagement_id=engagement_id_value,
+                target=body.phase,
+                params={
+                    "modules": network_modules,
+                    "egress_mode": "dynamic" if _dynamic else "static",
+                    "reason": _reason,
+                },
+            )
+            await session.commit()
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=_detail)
 
     lock = _egress_lock(request)
     if lock is None or getattr(request.app.state, "run_driver_factory", None) is None:
@@ -753,3 +830,122 @@ async def get_run_endpoint(
     if run is None or run.engagement_id != engagement_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="run introuvable")
     return await _run_detail(session, run)
+
+
+# --------------------------------------------------------------------------- #
+# P1a.5.3 / V1-E2 — Récupération contrôlée d'un incident de révocation (A4)   #
+# --------------------------------------------------------------------------- #
+
+egress_router = APIRouter(
+    prefix="/engagements/{engagement_id}/egress", tags=["egress"]
+)
+
+
+@egress_router.post("/revoke-retry")
+async def revoke_retry_endpoint(
+    engagement_id: uuid.UUID,
+    request: Request,
+    actor: CurrentUser = Depends(require_role("lead")),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """Rejeu opérateur d'une révocation en incident (§10.3, voie 1).
+
+    Condition : un run de l'engagement en `revocation_state=failed_incident`.
+    Le verrou est repris s'il est encore détenu par cet engagement avec un
+    token courant (rétention A4 : watchdog vivant) ; sinon une acquisition
+    neuve est tentée (D-03 : réessai sous nouveau bail + fencing valide).
+    La révocation n'est confirmée QUE sur accusé de désactivation/non-
+    activation ; succès => libération du verrou ; échec => l'incident reste
+    bloquant (verrou conservé, 409). La voie réconciliateur (crash Gateway)
+    relève de P1a.5.4.
+    """
+    _assert_control_held(request)
+    run = await session.scalar(
+        select(PhaseExecution)
+        .where(
+            PhaseExecution.engagement_id == engagement_id,
+            PhaseExecution.revocation_state == "failed_incident",
+        )
+        .order_by(PhaseExecution.created_at.desc())
+        .limit(1)
+    )
+    if run is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="aucun incident de révocation (failed_incident) pour cet engagement",
+        )
+    cycle: EgressPolicyCycle | None = getattr(request.app.state, "egress_cycle", None)
+    lock = _egress_lock(request)
+    if cycle is None or lock is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="cycle Egress ou verrou indisponible (fail-closed)",
+        )
+
+    # Reprise du bail retenu (A4) si encore courant ; sinon acquisition neuve.
+    retained: dict[Any, Any] = getattr(request.app.state, "retained_egress_leases", {})
+    handle = None
+    if isinstance(retained, dict):
+        candidate = retained.get(str(engagement_id))
+        if candidate is not None:
+            retained.pop(str(engagement_id), None)
+            try:
+                await lock.assert_current(candidate.lease)
+                handle = candidate
+            except (EgressLockLostError, EgressLockUnavailable):
+                handle = None  # bail expiré/perdu : acquisition neuve (D-03)
+    if handle is None:
+        try:
+            handle = await lock.acquire(engagement_id, lease_ms=LEASE_DEFAULT_MS)
+        except EgressLockUnavailable as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="verrou Egress indisponible (fail-closed)",
+            ) from exc
+        if handle is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="verrou Egress détenu par un autre engagement (séquentialité v1)",
+            )
+
+    try:
+        result = await cycle.revoke(engagement_id, handle.lease, run_id=run.id)
+    except Exception as exc:  # noqa: BLE001 — incident : journalisé, jamais masqué
+        logger.exception("revoke-retry : révocation échouée (run %s)", run.id)
+        result = RevocationResult(False, f"erreur inattendue : {exc}")
+
+    if result.confirmed:
+        await lock.release(handle)
+        await append_audit(
+            session,
+            action="egress.policy.revoke_retry_succeeded",
+            actor_id=actor.id,
+            engagement_id=engagement_id,
+            target=str(run.id),
+            params={"policy_version": result.policy_version},
+        )
+        await session.commit()
+        return {
+            "status": "revoked",
+            "run_id": str(run.id),
+            "policy_version": result.policy_version,
+        }
+
+    # Échec : l'incident reste bloquant — le verrou est CONSERVÉ (rétention,
+    # qu'il ait été repris ou nouvellement acquis) tant que la désactivation
+    # n'est pas prouvée (§10.3 : jamais d'échec assimilé à un succès).
+    if isinstance(retained, dict):
+        retained[str(engagement_id)] = handle
+    await append_audit(
+        session,
+        action="egress.policy.revoke_retry_failed",
+        actor_id=actor.id,
+        engagement_id=engagement_id,
+        target=str(run.id),
+        params={"reason": result.reason[:512]},
+    )
+    await session.commit()
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail=f"révocation toujours non prouvée (verrou conservé) : {result.reason}",
+    )

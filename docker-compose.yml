@@ -83,6 +83,10 @@ services:
       # Provisionnée par l'opérateur dans egress-gateway/keys/ (gitignored) ;
       # absente => génération refusée (fail-closed), jamais de clé éphémère.
       EGRESS_POLICY_PRIVATE_KEY_PATH: ${EGRESS_POLICY_PRIVATE_KEY_PATH:-/run/egress-keys/egress-policy.key}
+      # Volume des accusés d'activation Egress (P1a.5.3 §9.2) : lecture seule
+      # côté Gateway (le sas est seul écrivain). Absent/inaccessible => le
+      # cycle refuse de confirmer une activation (fail-closed).
+      EGRESS_RECEIPTS_DIR: ${EGRESS_RECEIPTS_DIR:-/etc/egress/receipts}
       # Mode Egress effectif (source de vérité unique H1, S4.1) : même
       # variable que celle du sas egress-gateway ci-dessous — le Gateway
       # ne peut plus croire être statique pendant que le sas est dynamique.
@@ -112,6 +116,11 @@ services:
       # Volume partagé des politiques Egress (DEC-010) : Gateway seule
       # écrivaine ; monté en lecture seule côté egress-gateway ci-dessous.
       - ./egress-gateway/dynamic:/etc/egress/dynamic
+      # Volume partagé des ACCUSÉS d'activation Egress (P1a.5.3, conception
+      # §9.2) : miroir exact du volume politique — Egress écrit, Gateway lit.
+      # La Gateway n'y écrit jamais (montage ro) ; un accusé absent est une
+      # activation incertaine (fail-closed), jamais une autorisation.
+      - ./egress-gateway/receipts:/etc/egress/receipts:ro
     networks:
       - db_net
       - queue_net
@@ -285,6 +294,9 @@ services:
       - ./egress-gateway/keys:/etc/egress/keys:ro
       # Politiques dynamiques publiées par Gateway : lecture seule stricte.
       - ./egress-gateway/dynamic:/etc/egress/dynamic:ro
+      # Accusés d'activation (P1a.5.3 §9.2) : le watcher les écrit APRÈS
+      # activation/désactivation effective (jamais sur la seule publication).
+      - ./egress-gateway/receipts:/etc/egress/receipts
     networks:
       worker_net:
         ipv4_address: 10.90.0.2

@@ -22,6 +22,16 @@ Processus côté Egress Gateway (lecture seule sur le volume partagé) :
   (``active.json`` + maps nginx dérivées A∪B) dans un répertoire **local**
   au sas, jamais sur le volume partagé. Le rechargement nginx lui-même
   relève d'un lot ultérieur : ici, l'activation est l'état du processus.
+- accusés d'activation (P1a.5.3, conception §9.2 / A3) : si un répertoire
+  d'accusés est configuré (``--receipts-dir``, volume partagé Egress écrit
+  / Gateway lu), le watcher y écrit APRÈS un ``_set_active`` réussi un
+  fichier ``receipt-<engagement>-v<N>.json`` horodaté liant version ET
+  contenu (``policy_version`` + ``content_hash``) au résultat effectif
+  (activated | deactivated_revoked | deactivated_expired | rejected).
+  L'accusé est une preuve fichier pour la Gateway ; il ne porte jamais le
+  contenu de la politique et ne devient jamais une autorité (l'autorité
+  reste la politique signée + le verrou). Un accusé plus ancien qu'un
+  traitement déjà effectué est ignoré côté Gateway (horizon monotone).
 
 Toute politique invalide laisse la dernière politique valide active
 inchangée ; si cette dernière expire, elle est désactivée (deny) plutôt
@@ -126,6 +136,7 @@ class EgressPolicyWatcher:
         now_fn: Callable[[], dt.datetime] | None = None,
         on_activate: Callable[[EgressPolicy | None], None] | None = None,
         cutoff: Callable[[EgressPolicy, str], None] | None = None,
+        receipts_dir: Path | None = None,
     ) -> None:
         self._policy_dir = policy_dir
         self._state_dir = state_dir
@@ -133,8 +144,119 @@ class EgressPolicyWatcher:
         self._now_fn = now_fn or (lambda: dt.datetime.now(tz=dt.UTC))
         self._on_activate = on_activate
         self._cutoff = cutoff
+        self._receipts_dir = receipts_dir
+        self._receipt_horizon = self._read_receipt_horizon()
         self._active: EgressPolicy | None = None
         self._floor: _Floor | None = self._read_floor()
+
+    # ---------------------------------------------------------- accusés (§9.2)
+
+    @property
+    def watcher_instance(self) -> str:
+        return f"{socket.gethostname()}:{os.getpid()}"
+
+    def _read_receipt_horizon(self) -> int:
+        """Horizon monotone des accusés émis par ce watcher (compteur local
+        au sas, jamais cru sans revalidation : illisible => 0, le plancher
+        anti-rejeu `active.json` reste la barrière côté sas)."""
+        if self._receipts_dir is None:
+            return 0
+        path = self._state_dir / "receipt-horizon.json"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            horizon = int(data["horizon"])
+            return horizon if horizon >= 0 else 0
+        except Exception:
+            return 0
+
+    def _persist_receipt_horizon(self) -> None:
+        if self._receipts_dir is None:
+            return
+        self._state_dir.mkdir(parents=True, exist_ok=True)
+        path = self._state_dir / "receipt-horizon.json"
+        tmp = self._state_dir / f".receipt-horizon.{uuid.uuid4().hex}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640)
+        try:
+            os.write(
+                fd,
+                json.dumps({"horizon": self._receipt_horizon}).encode("utf-8"),
+            )
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+
+    def _receipt_path(self, policy: EgressPolicy, outcome: str) -> Path:
+        if self._receipts_dir is None:  # pragma: no cover — invariant d'appel
+            raise RuntimeError("accusés désactivés : aucun chemin d'accusé")
+        name = f"receipt-{policy.engagement_id}-v{policy.policy_version}-{outcome}.json"
+        return self._receipts_dir / name
+
+    def _write_receipt(
+        self,
+        policy: EgressPolicy,
+        outcome: str,
+        *,
+        reason: str | None = None,
+        deactivated: EgressPolicy | None = None,
+    ) -> None:
+        """Écrit un accusé APRÈS l'effet claimed (jamais avant) : l'accusé
+        n'est écrit que si `_set_active` a réussi, ou pour un rejet effectif
+        d'un candidat bien formé. Atomicité tmp+rename (patron `_write_state`).
+        Déduplication : un accusé identique (même version + contenu + issue +
+        motif) n'est jamais réécrit — bornes face au polling de 2 s.
+        """
+        if self._receipts_dir is None:
+            return
+        try:
+            self._receipts_dir.mkdir(parents=True, exist_ok=True)
+            path = self._receipt_path(policy, outcome)
+            payload = {
+                "engagement_id": str(policy.engagement_id),
+                "policy_id": str(policy.policy_id),
+                "policy_version": policy.policy_version,
+                "content_hash": policy.content_hash,
+                "status": policy.status.value,
+                "outcome": outcome,
+                "reason": reason,
+                "deactivated_policy_id": (
+                    str(deactivated.policy_id) if deactivated is not None else None
+                ),
+                "deactivated_policy_version": (
+                    deactivated.policy_version if deactivated is not None else None
+                ),
+                "activated_at": self._now_fn().astimezone(dt.UTC).isoformat().replace(
+                    "+00:00", "Z"
+                ),
+                "horizon": self._receipt_horizon,
+                "watcher_instance": self.watcher_instance,
+            }
+            if path.is_file():
+                try:
+                    existing = json.loads(path.read_text(encoding="utf-8"))
+                except Exception:
+                    existing = None
+                if (
+                    isinstance(existing, dict)
+                    and existing.get("content_hash") == payload["content_hash"]
+                    and existing.get("outcome") == outcome
+                    and existing.get("reason") == reason
+                ):
+                    return  # accusé identique déjà émis : pas de réécriture
+            self._receipt_horizon += 1
+            tmp = self._receipts_dir / f".{path.name}.{uuid.uuid4().hex}.tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640)
+            try:
+                os.write(fd, (json.dumps(payload, indent=2) + "\n").encode("utf-8"))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp, path)
+            self._persist_receipt_horizon()
+        except Exception as exc:  # noqa: BLE001 — un accusé perdu n'ouvre rien :
+            # la Gateway traite l'absence d'accusé comme activation incertaine
+            # (fail-closed §9.2) ; l'effet sas, lui, est déjà effectif.
+            logger.error("écriture de l'accusé Egress échouée (%s) : %s", outcome, exc)
 
     @property
     def active_policy(self) -> EgressPolicy | None:
@@ -387,10 +509,14 @@ class EgressPolicyWatcher:
         # Expiration de la politique active : désactivation explicite (deny),
         # jamais d'autorisation implicite prolongée.
         if self._active is not None and self._active.expires_at <= now:
-            expired_engagement = self._active.engagement_id
-            self._apply_cutoff(self._active, "expired")
+            expired = self._active
+            expired_engagement = expired.engagement_id
+            self._apply_cutoff(expired, "expired")
             if not self._set_active(None):
                 return ScanOutcome.REJECTED
+            # Accusé APRÈS désactivation effective (jamais avant) : la Gateway
+            # ne libère jamais son verrou sur une expiration non prouvée (C1).
+            self._write_receipt(expired, ScanOutcome.DEACTIVATED_EXPIRED.value)
             logger.info("politique active expirée, désactivée : %s", expired_engagement)
             return ScanOutcome.DEACTIVATED_EXPIRED
 
@@ -452,11 +578,26 @@ class EgressPolicyWatcher:
                         and self._floor is not None
                         and policy.policy_version >= self._floor.policy_version
                     ):
-                        self._apply_cutoff(self._active, "revoked")
+                        deactivated = self._active
+                        self._apply_cutoff(deactivated, "revoked")
                         if not self._set_active(None):
                             return ScanOutcome.REJECTED
+                        # Accusé de désactivation (A4/C1) : preuve horodatée
+                        # requise avant toute libération du verrou côté Gateway.
+                        self._write_receipt(
+                            policy,
+                            ScanOutcome.DEACTIVATED_REVOKED.value,
+                            deactivated=deactivated,
+                        )
                         logger.info("politique active révoquée, désactivée")
                         return ScanOutcome.DEACTIVATED_REVOKED
+                    # Accusé de rejet d'un candidat bien formé (parse réussi) :
+                    # preuve de NON-activation utilisable par la Gateway pour
+                    # la libération conditionnelle (§9.3/C1). Dédupliqué par
+                    # (version, contenu, issue, motif) — jamais réécrit.
+                    self._write_receipt(
+                        policy, ScanOutcome.REJECTED.value, reason=reason
+                    )
                     logger.warning("candidat rejeté (%s) : %s", dir_name, reason)
                     rejected = True
                     continue
@@ -483,6 +624,9 @@ class EgressPolicyWatcher:
                 return ScanOutcome.UNCHANGED
             if not self._set_active(candidate):
                 return ScanOutcome.REJECTED
+            # Accusé d'activation APRÈS application runtime effective (maps +
+            # nginx/dnsmasq rechargés) — jamais sur la seule publication (§4.4).
+            self._write_receipt(candidate, ScanOutcome.ACTIVATED.value)
             logger.info(
                 "politique activée : engagement=%s version=%s",
                 candidate.engagement_id,
@@ -514,6 +658,8 @@ class EgressPolicyWatcher:
 
         if not self._set_active(candidate):
             return ScanOutcome.REJECTED
+        # Accusé d'activation APRÈS application runtime effective (voir plus haut).
+        self._write_receipt(candidate, ScanOutcome.ACTIVATED.value)
         logger.info(
             "politique activée : engagement=%s version=%s",
             candidate.engagement_id,
@@ -873,6 +1019,14 @@ def main(argv: list[str] | None = None) -> int:
         required=True,
         help="PEM de la clé publique Ed25519 Gateway provisionnée",
     )
+    parser.add_argument(
+        "--receipts-dir",
+        default=None,
+        help=(
+            "volume partagé des accusés (Egress écrit / Gateway lit, §9.2) ; "
+            "absent = accusés désactivés (comportement historique)"
+        ),
+    )
     parser.add_argument("--interval", type=float, default=2.0)
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO)
@@ -897,12 +1051,25 @@ def main(argv: list[str] | None = None) -> int:
         logger.error("configuration du watcher inutilisable, arrêt : %s", exc)
         return 2
     state_dir = Path(args.state_dir)
+    receipts_dir = Path(args.receipts_dir) if args.receipts_dir else None
+    if receipts_dir is not None:
+        try:
+            receipts_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            logger.error(
+                "répertoire d'accusés inaccessible (%s), accusés désactivés — "
+                "la Gateway traitera toute activation comme incertaine : %s",
+                receipts_dir,
+                exc,
+            )
+            receipts_dir = None
     watcher = EgressPolicyWatcher(
         Path(args.policy_dir),
         state_dir,
         public_key=public_key,
         cutoff=SsKillCutoff(),
         on_activate=lambda policy: _apply_runtime(policy, state_dir),
+        receipts_dir=receipts_dir,
     )
     watcher.run_forever(interval_seconds=args.interval)
     return 0

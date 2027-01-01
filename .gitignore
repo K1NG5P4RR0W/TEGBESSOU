@@ -34,6 +34,10 @@ artifacts/
 
 # Runtime Egress : politiques signées éphémères générées par les harnais
 egress-gateway/dynamic/
+# Runtime Egress : accusés d'activation éphémères (P1a.5.3 §9.2) — preuves
+# archivées dans .swarm/tegbessou/ avec empreintes, jamais dans le dépôt.
+egress-gateway/receipts/*
+!egress-gateway/receipts/.gitkeep
 # Sauvegardes et scripts de diagnostic jetables (consolidation 2026-12-29)
 *.bak
 gateway/tests/_scratch_*.py
