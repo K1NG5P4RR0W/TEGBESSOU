@@ -41,7 +41,9 @@ async def test_run_noop_success() -> None:
 async def test_run_noop_nonzero_exit_is_failed() -> None:
     redis = fakeredis.aioredis.FakeRedis()
     ctx = {"redis": redis, "job_id": "job-fail"}
-    result = await run_noop(ctx, ["/bin/false"], timeout_seconds=5.0)
+    # V1-E1-R1 : `false` n'est plus dans la liste d'identité (minimum réel :
+    # echo/id/sleep) — code non nul obtenu via `id` sur un utilisateur absent.
+    result = await run_noop(ctx, ["/usr/bin/id", "dec013-no-such-user"], timeout_seconds=5.0)
     assert result["status"] == "failed"
     assert result["exit_code"] != 0
     await redis.aclose()

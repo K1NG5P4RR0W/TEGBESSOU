@@ -24,6 +24,7 @@ import contextlib
 import logging
 import os
 import signal
+import stat
 import time
 import uuid
 from typing import Any
@@ -64,11 +65,24 @@ logger = logging.getLogger(__name__)
 _CANCEL_POLL_SECONDS = 0.2
 _MAX_STDOUT_BYTES = 64 * 1024
 
-# DEC-013 TC-5 : seuls ces binaires triviaux (aucun trafic possible) peuvent
-# relever de l'exemption locale de `run_noop` — la liste construite par
-# `POST /tasks/noop` (`echo`/`id`/`sleep`). Tout autre argv passé à
-# `run_noop` est classé réseau et exige un fencing vérifiable.
-_LOCAL_NOOP_BINARIES = frozenset({"echo", "id", "sleep", "true", "false"})
+# DEC-013 TC-5 / V1-E1-R1 : l'exemption locale de `run_noop` repose sur
+# l'IDENTITÉ de l'exécutable, pas sur son nom. Seuls ces chemins système
+# EXACTS (les trois commandes réellement exposées par `POST /tasks/noop`,
+# dans leurs deux formes canoniques Debian — `/bin` étant un lien vers
+# `/usr/bin`) peuvent bénéficier de l'exemption. Tout autre argv passé à
+# `run_noop` — nom nu, chemin relatif, chemin `..`, même nom dans /tmp, lien
+# symbolique hors liste, binaire inconnu — est classé réseau et exige un
+# fencing vérifiable (refus par défaut).
+_LOCAL_NOOP_EXECUTABLES = frozenset(
+    {
+        "/bin/echo",
+        "/usr/bin/echo",
+        "/bin/id",
+        "/usr/bin/id",
+        "/bin/sleep",
+        "/usr/bin/sleep",
+    }
+)
 
 # Tâches de coupure de groupe planifiées en arrière-plan (cas annulation :
 # voir `_schedule_group_kill`). Référence forte obligatoire — asyncio ne
@@ -144,13 +158,79 @@ async def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
     await proc.wait()
 
 
+def _system_executable_identity(path: str) -> bool:
+    """V1-E1-R1 : identité d'exécutable système de confiance.
+
+    Vrai seulement si `path` (déjà restreint à la liste exacte ci-dessus)
+    est un fichier RÉGULIER, exécutable, propriété de root (uid 0), NON
+    inscriptible par le groupe/les autres, et si tous ses répertoires
+    parents sont également propriété de root et non inscriptibles — de
+    sorte qu'un attaquant avec accès à la file (non-root) ne puisse ni
+    usurper ni remplacer l'exécutable entre validation et lancement.
+    Toute ambiguïté => False (refus de l'exemption => fencing requis).
+    """
+    try:
+        st = os.stat(path)  # identité finale (lien symbolique résolu)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    if not (st.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)):
+        return False
+    if st.st_uid != 0:
+        return False
+    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        return False
+    if not os.access(path, os.X_OK):
+        return False
+    parent = os.path.dirname(path)
+    while parent and parent != "/":
+        try:
+            dst = os.stat(parent)
+        except OSError:
+            return False
+        if dst.st_uid != 0 or (dst.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+            return False
+        parent = os.path.dirname(parent)
+    return True
+
+
+def _noop_local_identity_ok(candidate: str) -> bool:
+    """V1-E1-R1 : exemption locale de `run_noop` fondée sur l'identité.
+
+    Exige un chemin ABSOLU canonique (aucun composant vide/`.`/`..`, pas de
+    barre finale), présent dans la liste EXACTE des exécutables approuvés,
+    ET dont la cible résolue (`realpath`) reste dans cette liste (le lien
+    `/bin -> /usr/bin` de Debian est donc toléré, tout lien sortant de la
+    liste est refusé), ET une identité système de confiance (`_system_
+    executable_identity`). Un nom nu, un chemin relatif, un même nom dans
+    /tmp ou un lien substitué échouent => classé réseau (fencing requis).
+    """
+    if not candidate.startswith("/"):
+        return False
+    parts = candidate.split("/")
+    if any(part in ("", ".", "..") for part in parts[1:-1]):
+        return False
+    if not parts[-1] or parts[-1] in (".", ".."):
+        return False
+    if candidate not in _LOCAL_NOOP_EXECUTABLES:
+        return False
+    resolved = os.path.realpath(candidate)
+    if resolved not in _LOCAL_NOOP_EXECUTABLES:
+        return False
+    return _system_executable_identity(resolved)
+
+
 def _noop_requires_network(args: object) -> bool:
-    """DEC-013 TC-1/TC-5 : `run_noop` n'est local que pour un argv trivial
-    contrôlé (binaire allowlisté). Tout le reste — argv vide, non-typé,
-    binaire inconnu — est classé réseau (fencing obligatoire)."""
+    """DEC-013 TC-1/TC-5 + V1-E1-R1 : `run_noop` n'est local que pour un
+    argv dont le premier élément est un EXÉCUTABLE SYSTÈME APPROUVÉ à son
+    chemin exact et vérifié par identité (pas par nom). Tout le reste —
+    argv vide, non-typé, nom nu, chemin relatif/`..`, même nom dans un
+    répertoire non approuvé, lien substitué, binaire inconnu — est classé
+    réseau (fencing obligatoire)."""
     if not isinstance(args, list) or not args or not all(isinstance(a, str) for a in args):
         return True
-    return args[0].rsplit("/", 1)[-1] not in _LOCAL_NOOP_BINARIES
+    return not _noop_local_identity_ok(args[0])
 
 
 def _fencing_epoch(fencing: object) -> object:
