@@ -724,6 +724,74 @@ async def test_cycle_revoke_short_circuit_not_needed(cycle_env: _CycleEnv) -> No
     await env.lock.release(handle)
 
 
+def test_build_cycle_unreadable_private_key_fail_closed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    """Régression egress-ci : un fichier de clé PRIVÉ présent mais ILLISIBLE
+    (permissions appuser) ne doit jamais faire tomber le Gateway au
+    démarrage (lifespan) — le fail-closed veut « cycle non câblé, réseau
+    refusé par les gardes S4.1/S5 R1 », pas « panne au démarrage »."""
+    import app.security.egress_policy_generator as gen_mod
+    from app.core.config import settings
+    from app.services.egress_policy_cycle import build_egress_policy_cycle
+
+    def _boom() -> None:
+        raise PermissionError(
+            13, "Permission denied", "/run/egress-keys/egress-policy.key"
+        )
+
+    monkeypatch.setattr(gen_mod, "private_key_from_settings", _boom)
+    monkeypatch.setattr(settings, "egress_dynamic", True)
+    key = tmp_path / "egress-policy.key"
+    key.write_text("présent sur le montage, lecture refusée simulée")
+    monkeypatch.setattr(settings, "egress_policy_private_key_path", str(key))
+    result = build_egress_policy_cycle(
+        sessionmaker=MagicMock(), redis=MagicMock(), lock=None  # type: ignore[arg-type]
+    )
+    assert result is None
+
+
+def test_build_cycle_unreadable_osint_fail_closed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    """Même contrat fail-closed pour une source OSINT illisible (erreur
+    d'E/S) : le cycle n'est pas câblé, jamais d'exception au démarrage."""
+    import app.security.egress_policy_generator as gen_mod
+    import app.services.egress_policy_cycle as cycle_mod
+    from app.core.config import settings
+
+    def _boom_osint(_path: pathlib.Path) -> list[str]:
+        raise OSError(5, "Input/output error", "allowlist-osint.conf")
+
+    monkeypatch.setattr(cycle_mod, "load_approved_osint_sources", _boom_osint)
+    monkeypatch.setattr(
+        gen_mod, "private_key_from_settings", _make_test_key
+    )
+    monkeypatch.setattr(settings, "egress_dynamic", True)
+    key = tmp_path / "egress-policy.key"
+    key.write_text("x")
+    monkeypatch.setattr(settings, "egress_policy_private_key_path", str(key))
+    policy_dir = tmp_path / "policy"
+    policy_dir.mkdir()
+    receipts = tmp_path / "receipts"
+    receipts.mkdir()
+    monkeypatch.setattr(settings, "egress_policy_dir", str(policy_dir))
+    monkeypatch.setattr(settings, "egress_receipts_dir", str(receipts))
+    monkeypatch.setattr(
+        settings, "egress_osint_allowlist_path", str(tmp_path / "osint.conf")
+    )
+    result = cycle_mod.build_egress_policy_cycle(
+        sessionmaker=MagicMock(), redis=MagicMock(), lock=None  # type: ignore[arg-type]
+    )
+    assert result is None
+
+
+def _make_test_key():
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    return Ed25519PrivateKey.generate()
+
+
 async def test_cycle_rejects_lease_engagement_mismatch(cycle_env: _CycleEnv) -> None:
     env = cycle_env
     lease = LockLease(

@@ -759,9 +759,27 @@ def build_egress_policy_cycle(
             settings.egress_policy_private_key_path,
         )
         return None
-    from app.security.egress_policy_generator import private_key_from_settings
+    from app.security.egress_policy_generator import (
+        EgressPolicyGenerationError,
+        private_key_from_settings,
+    )
 
-    private_key = private_key_from_settings()
+    # Lecture de la clé AU DÉMARRAGE : un fichier présent mais illisible
+    # (permissions, E/S) ne doit JAMAIS empêcher le Gateway de démarrer —
+    # le fail-closed veut « refuser le réseau » (cycle non câblé, gardes
+    # S4.1/S5 R1), pas « tomber en panne ». La correction de permissions
+    # relève du provisionnement (provision_egress_runtime.sh env) ; un
+    # redémarrage du Gateway resservira la clé corrigée.
+    try:
+        private_key = private_key_from_settings()
+    except (EgressPolicyGenerationError, OSError) as exc:
+        logger.warning(
+            "cycle Egress non câblé : clé privée Ed25519 illisible (%s) — "
+            "fail-closed (modules réseau refusés par les gardes S4.1/S5 R1) ; "
+            "vérifier le provisionnement des clés",
+            exc,
+        )
+        return None
     if private_key is None:
         logger.warning("cycle Egress non câblé : aucune clé privée Ed25519 fiable")
         return None
@@ -777,7 +795,7 @@ def build_egress_policy_cycle(
     osint_path = Path(settings.egress_osint_allowlist_path)
     try:
         osint_sources = load_approved_osint_sources(osint_path)
-    except EgressPolicyGenerationError as exc:
+    except (EgressPolicyGenerationError, OSError) as exc:
         logger.warning("cycle Egress non câblé : sources OSINT illisibles : %s", exc)
         return None
     logger.info(
