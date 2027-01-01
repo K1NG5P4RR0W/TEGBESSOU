@@ -245,7 +245,11 @@ class EgressPolicyWatcher:
                     return  # accusé identique déjà émis : pas de réécriture
             self._receipt_horizon += 1
             tmp = self._receipts_dir / f".{path.name}.{uuid.uuid4().hex}.tmp"
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640)
+            # Mode 0644 : les accusés sont lus par la Gateway (autre UID du
+            # conteneur que le watcher du sas) — le contenu est PUBLIC par
+            # construction (métadonnées signées vérifiables, jamais de
+            # secret), comme les politiques du volume partagé.
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
             try:
                 os.write(fd, (json.dumps(payload, indent=2) + "\n").encode("utf-8"))
                 os.fsync(fd)

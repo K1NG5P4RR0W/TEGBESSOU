@@ -425,9 +425,18 @@ async def cmd_enqueue_sleep(engagement_id: uuid.UUID, seconds: int) -> None:
 
 
 async def cmd_enqueue_echo() -> None:
-    """B5.2.5.2 : job NEUF enfilé APRÈS rétablissement Redis (sans fencing,
-    job frais) — prouve la reprise automatique du polling du Worker
-    résilient sans aucun redémarrage manuel du conteneur worker."""
+    """B5.2.5.2 : job NEUF enfilé APRÈS rétablissement Redis (job frais) —
+    prouve la reprise automatique du polling du Worker résilient sans
+    aucun redémarrage manuel du conteneur worker.
+
+    Adaptation V1-E2 (DEC-013) : la sonde de reprise utilise `run_noop`
+    (exemption locale contrôlée — identité d'exécutable V1-E1-R1) et non
+    `run_tool` : depuis V1-E1, tout job `run_tool` classé réseau SANS
+    fencing vérifiable est REFUSÉ (fencing_missing, autorité finale du
+    worker) — l'ancienne sonde sans fencing n'est plus valide sous
+    DEC-013. L'objet du scénario (reprise du polling après perte Redis)
+    est préservé : un job neuf légitime est traité sans redémarrage.
+    """
     from arq import create_pool
     from arq.connections import RedisSettings
     from arq.jobs import Job
@@ -438,7 +447,7 @@ async def cmd_enqueue_echo() -> None:
         try:
             job_id = uuid.uuid4()
             await pool.enqueue_job(
-                "run_tool", ["/bin/echo", "b5252-recovery-ok"], 10.0, None,
+                "run_noop", ["/bin/echo", "b5252-recovery-ok"], 10.0, None,
                 _job_id=str(job_id),
             )
             job = Job(str(job_id), pool)

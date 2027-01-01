@@ -50,6 +50,7 @@ KEYS_DIR="egress-gateway/keys"
 KEY_FILE="$KEYS_DIR/egress-policy.key"
 PUB_FILE="$KEYS_DIR/egress-policy.pub"
 DYNAMIC_DIR="egress-gateway/dynamic"
+RECEIPTS_DIR="egress-gateway/receipts"
 
 log() { printf '[provision-egress] %s\n' "$*"; }
 die() { printf '[provision-egress] ERREUR : %s\n' "$*" >&2; exit 1; }
@@ -122,6 +123,24 @@ phase_env() {
     compose_exec gateway test -w /etc/egress/dynamic \
         || die "dynamic/ non inscriptible par appuser dans le conteneur gateway"
     log "dynamic/ accessible (gateway appuser + harnais hôte)"
+
+    # --- receipts/ : volume des accusés d'activation (P1a.5.3, §9.2) ---
+    # Le watcher du sas (root SANS CAP_DAC_OVERRIDE — cap_drop ALL du
+    # compose) y écrit après activation/désactivation EFFECTIVE ; la
+    # Gateway (appuser) y lit. Mode 1777 (sticky, comme /tmp) : le sas
+    # écrit via le bit « autres », la gateway lit ; les fichiers d'accusés
+    # sont écrits en 0644 (contenu PUBLIC par construction — métadonnées
+    # signées vérifiables, jamais de secret, comme les politiques).
+    mkdir -p "$RECEIPTS_DIR"
+    if ! chmod 1777 "$RECEIPTS_DIR" 2>/dev/null; then
+        sudo -n chmod 1777 "$RECEIPTS_DIR" 2>/dev/null \
+            || die "receipts/ non accessible (chmod refusé sans sudo) — sudo chmod 1777 $RECEIPTS_DIR"
+    fi
+    compose_exec egress-gateway sh -c 'touch /etc/egress/receipts/.perm-check && rm -f /etc/egress/receipts/.perm-check' \
+        || die "receipts/ non inscriptible par le watcher du sas (vérifier le mode 1777)"
+    compose_exec gateway test -r /etc/egress/receipts \
+        || die "receipts/ non lisible par appuser dans le conteneur gateway"
+    log "receipts/ accessible (sas écrit 1777, gateway lit)"
 
     # --- migrations PostgreSQL : schéma complet AVANT tout driver ---
     log "alembic upgrade head (conteneur one-shot gateway)"

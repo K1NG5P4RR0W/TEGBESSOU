@@ -262,6 +262,34 @@ class EgressPolicyCycle:
             ),
         )
 
+    async def _revoke_target_run(
+        self, session: AsyncSession, engagement_id: uuid.UUID
+    ) -> PhaseExecution | None:
+        """Run dont l'état de révocation doit être soldé.
+
+        Le run actif d'abord ; sinon (le run est déjà SOLDÉ — cas nominal
+        P1a.5.3 : la PhaseRunner révoque dans son `finally`, APRÈS que le
+        run a été soldé `completed`/`failed`) le run le plus récent encore
+        en `revocation_state='pending'`. Sans ce repli, l'état resterait
+        `pending` après une révocation prouvée et le gate de libération
+        (A4/M9) retiendrait le verrou à tort.
+        """
+        run = await self._active_run(session, engagement_id)
+        if run is not None:
+            return run
+        return cast(
+            "PhaseExecution | None",
+            await session.scalar(
+                select(PhaseExecution)
+                .where(
+                    PhaseExecution.engagement_id == engagement_id,
+                    PhaseExecution.revocation_state == "pending",
+                )
+                .order_by(PhaseExecution.created_at.desc())
+                .limit(1)
+            ),
+        )
+
     async def _set_run_revocation_state(
         self, engagement_id: uuid.UUID, state: str, *, run_id: uuid.UUID | None = None
     ) -> None:
@@ -275,7 +303,7 @@ class EgressPolicyCycle:
             if run_id is not None:
                 run = await session.get(PhaseExecution, run_id)
             if run is None:
-                run = await self._active_run(session, engagement_id)
+                run = await self._revoke_target_run(session, engagement_id)
             if run is not None:
                 run.revocation_state = state
                 await session.commit()
@@ -538,7 +566,7 @@ class EgressPolicyCycle:
             if run_id is not None:
                 run_probe = await session.get(PhaseExecution, run_id)
             if run_probe is None:
-                run_probe = await self._active_run(session, engagement_id)
+                run_probe = await self._revoke_target_run(session, engagement_id)
             if run_probe is not None and run_probe.revocation_state == "not_needed":
                 return RevocationResult(True, "aucune_politique_publiee")
         last_error = "révocation non publiée"
@@ -630,7 +658,7 @@ class EgressPolicyCycle:
             if run_id is not None:
                 run = await session.get(PhaseExecution, run_id)
             if run is None:
-                run = await self._active_run(session, engagement_id)
+                run = await self._revoke_target_run(session, engagement_id)
             if run is not None:
                 run.revocation_state = "confirmed"
             await append_audit(
