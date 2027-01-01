@@ -12,6 +12,15 @@ from app.execution.inmemory_adapter import InMemoryAdapter
 from app.execution.module_registry import ModuleRegistryService, ModuleSpec
 from app.execution.phase_runner import PhaseRunner
 from app.security.agent_permissions import AgentPermissions
+from app.security.egress_lock import LockLease
+
+
+def _lease() -> LockLease:
+    # DEC-013 : modules réseau sous cycle simulé => bail pré-acquis requis.
+    eng = uuid.uuid4()
+    return LockLease(
+        engagement_id=eng, epoch=1, token=f"{eng}:1:test-lease", lease_ms=30_000
+    )
 
 
 class MockExecuteResult:
@@ -171,7 +180,7 @@ async def test_phase_runner_agent_task_path(
         event_bus=mock_event_bus,
         # S5/R1 : mécanique AgentTask simulée sur modules réseau —
         # cycle explicitement déclaré pour ce runner de test.
-        egress_policy_cycle_available=True,
+        egress_policy_cycle_available=True, egress_lease=_lease(),
     )
     phase_runner._session = mock_session
     phase_runner._registry.load_all = AsyncMock(return_value=sample_modules)
@@ -244,7 +253,7 @@ async def test_phase_runner_agent_task_failure(
         event_bus=mock_event_bus,
         # S5/R1 : mécanique AgentTask simulée sur modules réseau —
         # cycle explicitement déclaré pour ce runner de test.
-        egress_policy_cycle_available=True,
+        egress_policy_cycle_available=True, egress_lease=_lease(),
     )
     phase_runner._session = mock_session
     phase_runner._registry.load_all = AsyncMock(return_value=sample_modules)

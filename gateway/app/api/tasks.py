@@ -129,14 +129,16 @@ async def _refuse_legacy_network_if_dynamic(
     actor_id: uuid.UUID,
     tool: str,
 ) -> None:
-    """Garde D04/C6 (conception §12.3-2) : en mode Egress dynamique, les
-    enqueues legacy réseau (`subfinder`, `httpx`) sont refusés explicitement
-    (409 + audit) — le trafic réseau de production n'existe que via le
-    parcours officiel Run API -> RunDriver (DEC-010). `run_noop` (sans
-    réseau) n'est pas affecté. En mode statique, comportement legacy gelé
-    inchangé (migration complète : P1a.5.5)."""
-    if not egress_dynamic_enabled():
-        return
+    """Garde D04/C6 + DEC-013 TC-2/TC-6 : les enqueues legacy réseau
+    (`subfinder`, `httpx`) n'ont aucun contexte de bail Egress — ils sont
+    donc refusés explicitement (409 + audit) dans TOUS les modes :
+    - mode dynamique : chemin legacy indisponible (D04/C6 historique) ;
+    - mode statique : DEC-013 — une tâche réseau sans fencing vérifiable
+      ne peut pas être admise ; le worker la refuserait de toute façon
+      (autorité finale). Réouverture = migration V1-E4 (P1a.5.5) qui
+      dotera ce chemin d'un fencing ou le confirmera gelé-refusé.
+    `run_noop` (local pur contrôlé, TC-5) n'est pas affecté."""
+    dynamic = egress_dynamic_enabled()
     await append_audit(
         session,
         action="task.enqueue.refused_legacy",
@@ -144,8 +146,13 @@ async def _refuse_legacy_network_if_dynamic(
         engagement_id=engagement_id,
         target=tool,
         params={
-            "egress_mode": "dynamic",
-            "reason": "legacy network path unavailable in dynamic egress mode",
+            "egress_mode": "dynamic" if dynamic else "static",
+            "fencing_required": True,
+            "reason": (
+                "legacy network path unavailable in dynamic egress mode"
+                if dynamic
+                else "legacy network task without verifiable egress fencing (DEC-013)"
+            ),
         },
     )
     await session.commit()
@@ -154,6 +161,9 @@ async def _refuse_legacy_network_if_dynamic(
         detail=(
             "chemin legacy indisponible en mode dynamique Egress "
             "— utiliser le parcours PhaseRunner"
+            if dynamic
+            else "tâche réseau legacy sans fencing Egress vérifiable refusée "
+            "(DEC-013) — utiliser le parcours PhaseRunner"
         ),
     )
 
@@ -246,7 +256,11 @@ async def enqueue_noop_task(
         actor_id=actor.id,
         engagement_id=engagement_id,
         target=body.command,
-        params={"task_id": str(task_id)},
+        params={
+            "task_id": str(task_id),
+            "classification": "local_pure",
+            "fencing": "exempt",
+        },
     )
     await session.commit()
     await arq_pool.enqueue_job("run_noop", args, body.timeout_seconds, _job_id=str(task_id))
@@ -266,9 +280,10 @@ async def enqueue_subfinder_task(
     (voir app/wrappers/subfinder.py), sortie réseau via le sas d'egress."""
     _assert_control_held(request)
     eng = await _get_active_engagement(session, engagement_id)
-    await _refuse_legacy_network_if_dynamic(
-        session, engagement_id=engagement_id, actor_id=actor.id, tool="subfinder"
-    )
+    if egress_dynamic_enabled():
+        await _refuse_legacy_network_if_dynamic(
+            session, engagement_id=engagement_id, actor_id=actor.id, tool="subfinder"
+        )
     await _enforce_rate_limit(arq_pool, session, engagement_id=engagement_id, actor_id=actor.id)
     try:
         await enforce_scope(
@@ -276,6 +291,9 @@ async def enqueue_subfinder_task(
         )
     except ScopeViolationError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    await _refuse_legacy_network_if_dynamic(
+        session, engagement_id=engagement_id, actor_id=actor.id, tool="subfinder"
+    )
 
     wrapper = SubfinderWrapper(recursive=body.recursive)
     try:
@@ -321,9 +339,10 @@ async def enqueue_httpx_task(
     sortie réseau via le sas d'egress (allowlist A, cible de l'engagement)."""
     _assert_control_held(request)
     eng = await _get_active_engagement(session, engagement_id)
-    await _refuse_legacy_network_if_dynamic(
-        session, engagement_id=engagement_id, actor_id=actor.id, tool="httpx"
-    )
+    if egress_dynamic_enabled():
+        await _refuse_legacy_network_if_dynamic(
+            session, engagement_id=engagement_id, actor_id=actor.id, tool="httpx"
+        )
     await _enforce_rate_limit(arq_pool, session, engagement_id=engagement_id, actor_id=actor.id)
     try:
         await enforce_scope(
@@ -331,6 +350,9 @@ async def enqueue_httpx_task(
         )
     except ScopeViolationError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    await _refuse_legacy_network_if_dynamic(
+        session, engagement_id=engagement_id, actor_id=actor.id, tool="httpx"
+    )
 
     wrapper = get_wrapper("httpx")
     try:

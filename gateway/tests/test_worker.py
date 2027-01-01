@@ -10,7 +10,22 @@ import textwrap
 
 import fakeredis.aioredis
 
+from app.security.egress_lock import LOCK_KEY
 from app.worker import run_httpx, run_noop, run_subfinder
+
+_ENG = "11111111-1111-4111-8111-111111111111"
+_TOKEN = f"{_ENG}:7:tok-test"
+
+
+async def _fenced_redis() -> fakeredis.aioredis.FakeRedis:
+    """DEC-013 : les fonctions réseau exigent un fencing vérifiable."""
+    redis = fakeredis.aioredis.FakeRedis()
+    await redis.set(LOCK_KEY, _TOKEN)
+    return redis
+
+
+def _fencing() -> dict:
+    return {"engagement_id": _ENG, "epoch": 7, "token": _TOKEN}
 
 
 async def test_run_noop_success() -> None:
@@ -76,10 +91,10 @@ def _fake_tool_script(tmp_path, stdout: str, sleep_seconds: float = 0.0) -> list
 
 
 async def test_run_subfinder_success(tmp_path) -> None:
-    redis = fakeredis.aioredis.FakeRedis()
+    redis = await _fenced_redis()
     ctx = {"redis": redis, "job_id": "job-subfinder-ok"}
     args = _fake_tool_script(tmp_path, '{"host":"api.example.com"}\n')
-    result = await run_subfinder(ctx, args, timeout_seconds=5.0)
+    result = await run_subfinder(ctx, args, timeout_seconds=5.0, fencing=_fencing())
     assert result["status"] == "done"
     assert result["exit_code"] == 0
     assert "api.example.com" in result["stdout"]
@@ -87,16 +102,16 @@ async def test_run_subfinder_success(tmp_path) -> None:
 
 
 async def test_run_subfinder_timeout_is_failed(tmp_path) -> None:
-    redis = fakeredis.aioredis.FakeRedis()
+    redis = await _fenced_redis()
     ctx = {"redis": redis, "job_id": "job-subfinder-timeout"}
     args = _fake_tool_script(tmp_path, "", sleep_seconds=5.0)
-    result = await run_subfinder(ctx, args, timeout_seconds=0.3)
+    result = await run_subfinder(ctx, args, timeout_seconds=0.3, fencing=_fencing())
     assert result["status"] == "failed"
     await redis.aclose()
 
 
 async def test_run_subfinder_cancel_key_is_killed(tmp_path) -> None:
-    redis = fakeredis.aioredis.FakeRedis()
+    redis = await _fenced_redis()
     job_id = "job-subfinder-kill"
     ctx = {"redis": redis, "job_id": job_id}
     args = _fake_tool_script(tmp_path, "", sleep_seconds=5.0)
@@ -105,16 +120,18 @@ async def test_run_subfinder_cancel_key_is_killed(tmp_path) -> None:
         await asyncio.sleep(0.2)
         await redis.set(f"job:cancel:{job_id}", "1")
 
-    result, _ = await asyncio.gather(run_subfinder(ctx, args, timeout_seconds=5.0), _cancel_soon())
+    result, _ = await asyncio.gather(
+        run_subfinder(ctx, args, timeout_seconds=5.0, fencing=_fencing()), _cancel_soon()
+    )
     assert result["status"] == "killed"
     await redis.aclose()
 
 
 async def test_run_httpx_success(tmp_path) -> None:
-    redis = fakeredis.aioredis.FakeRedis()
+    redis = await _fenced_redis()
     ctx = {"redis": redis, "job_id": "job-httpx-ok"}
     args = _fake_tool_script(tmp_path, '{"url":"https://example.com","status_code":200}\n')
-    result = await run_httpx(ctx, args, timeout_seconds=5.0)
+    result = await run_httpx(ctx, args, timeout_seconds=5.0, fencing=_fencing())
     assert result["status"] == "done"
     assert result["exit_code"] == 0
     assert "example.com" in result["stdout"]
@@ -122,9 +139,9 @@ async def test_run_httpx_success(tmp_path) -> None:
 
 
 async def test_run_httpx_timeout_is_failed(tmp_path) -> None:
-    redis = fakeredis.aioredis.FakeRedis()
+    redis = await _fenced_redis()
     ctx = {"redis": redis, "job_id": "job-httpx-timeout"}
     args = _fake_tool_script(tmp_path, "", sleep_seconds=5.0)
-    result = await run_httpx(ctx, args, timeout_seconds=0.3)
+    result = await run_httpx(ctx, args, timeout_seconds=0.3, fencing=_fencing())
     assert result["status"] == "failed"
     await redis.aclose()

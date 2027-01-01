@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import re
 import uuid
 from typing import Any
@@ -39,7 +40,9 @@ from app.execution.adapter import (
     JobTimeoutError,
 )
 from app.security.agent_permissions import AgentPermissions, _target_in_list
-from app.security.egress_lock import fencing_current
+from app.security.egress_lock import fencing_current, log_fencing_refusal
+
+logger = logging.getLogger(__name__)
 
 _BINARY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
@@ -132,15 +135,36 @@ class WorkerToolAdapter(ExecutionAdapter):
             or not _BINARY_RE.match(args[0].rsplit("/", 1)[-1])
         ):
             raise AdapterUnavailableError("arguments de sous-job invalides")
-        if self._fencing is not None and self._fencing.get("engagement_id") not in (
-            None,
-            str(self._engagement_id),
-        ):
+        # DEC-013 TC-2/TC-6 (sous-jobs) : un sous-job d'outil est une
+        # exécution susceptible de trafic réseau (`run_tool` côté worker
+        # exige toujours un fencing). Le fencing parent est donc
+        # OBLIGATOIRE ici : absent, incohérent avec l'engagement du
+        # parent ou non courant => refus avant tout enqueue. Aucune
+        # exemption locale n'est reconstituée à ce niveau : un module
+        # local-exempté n'a pas de sous-job outil réseau (sinon sa
+        # classification est contradictoire et le worker l'a classé
+        # réseau en amont).
+        if not isinstance(self._fencing, dict) or self._fencing.get(
+            "engagement_id"
+        ) != str(self._engagement_id):
+            log_fencing_refusal(
+                logger,
+                component="WorkerToolAdapter._validate_spec",
+                engagement_id=self._engagement_id,
+                task_id=self._parent_task_id,
+                reason="fencing_missing_or_engagement_mismatch",
+            )
             raise AdapterUnavailableError("fencing incohérent avec l'engagement du parent")
         pool = await self._get_pool()
-        if self._fencing is not None and not await fencing_current(
-            getattr(pool, "redis", pool), self._fencing
-        ):
+        if not await fencing_current(getattr(pool, "redis", pool), self._fencing):
+            log_fencing_refusal(
+                logger,
+                component="WorkerToolAdapter._validate_spec",
+                engagement_id=self._engagement_id,
+                epoch=self._fencing.get("epoch"),
+                task_id=self._parent_task_id,
+                reason="fencing_lost",
+            )
             raise AdapterUnavailableError(
                 "fencing Egress invalide ou périmé : sous-job refusé (fail-closed)"
             )

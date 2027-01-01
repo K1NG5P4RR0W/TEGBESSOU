@@ -12,6 +12,15 @@ from app.execution.phase_runner import (
     PhaseRunnerError,
 )
 from app.models.tables import Checkpoint, Engagement, PhaseExecution
+from app.security.egress_lock import LockLease
+
+
+def _lease() -> LockLease:
+    # DEC-013 : module réseau sous cycle simulé => bail pré-acquis requis.
+    eng = uuid.uuid4()
+    return LockLease(
+        engagement_id=eng, epoch=1, token=f"{eng}:1:test-lease", lease_ms=30_000
+    )
 
 
 class MockExecuteResult:
@@ -334,7 +343,7 @@ async def test_phase_runner_execute_module_calls_adapter():
         adapter,
         MagicMock(),
         allow_legacy_jobspec=True,
-        egress_policy_cycle_available=True,
+        egress_policy_cycle_available=True, egress_lease=_lease(),
     )
     phase_runner._adapter.enqueue = AsyncMock(return_value=uuid.uuid4())
     phase_runner._adapter.get_result = AsyncMock(return_value=MagicMock(status="done"))
@@ -363,7 +372,7 @@ async def test_phase_runner_execute_module_fails_on_tool_error():
         adapter,
         MagicMock(),
         allow_legacy_jobspec=True,
-        egress_policy_cycle_available=True,
+        egress_policy_cycle_available=True, egress_lease=_lease(),
     )
     phase_runner._adapter.enqueue = AsyncMock(return_value=uuid.uuid4())
     phase_runner._adapter.get_result = AsyncMock(

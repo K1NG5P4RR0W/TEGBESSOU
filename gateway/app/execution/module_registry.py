@@ -85,19 +85,42 @@ class ModuleSpec:
         cette nature : elles activent/désactivent, elles ne reclassifient
         pas (`filter_enabled_for_engagement`).
         """
-        config = self.config_json
-        if not isinstance(config, dict):
-            return True
-        explicit = [
-            config[key] for key in ("requires_network", "network", "egress") if key in config
-        ]
-        if not explicit:
-            return True
-        if any(type(value) is not bool for value in explicit):
-            return True
-        if any(explicit):
-            return True
-        return _behavioral_network_triggers(config)
+        return requires_network_from_config(self.config_json)
+
+
+#: Modules connus pour exécuter du trafic réseau sortant par construction
+#: (DEC-013 TC-1/TC-6) : même une configuration forgée les déclarant
+#: locaux ne peut pas les exempter du fencing — ni à l'admission
+#: (`ArqAdapter`), ni au worker (autorité finale). Ce sont les deux seuls
+#: modules exécutés par `run_agent_task` aujourd'hui (M1 passive OSINT
+#: sortante allowlist B, M2 énumération sortante).
+KNOWN_NETWORK_MODULE_IDS: frozenset[str] = frozenset(
+    {"recon.m01_osint", "recon.m02_subdomains"}
+)
+
+
+def requires_network_from_config(config: object) -> bool:
+    """Classification réseau fail-closed d'une configuration de module.
+
+    Extraction pure de la règle `ModuleSpec.requires_network` (C-R1a) pour
+    les frontières sans accès DB (worker, adaptateurs) : le worker
+    reclasse la `module_config` portée par la tâche avec EXACTEMENT la
+    même règle que le registre — aucun mécanisme parallèle (DEC-013-B),
+    aucun booléen libre fourni par l'appelant ne peut créer l'exemption.
+    Absent/non-dict/non-booléen/contradictoire = réseau.
+    """
+    if not isinstance(config, dict):
+        return True
+    explicit = [
+        config[key] for key in ("requires_network", "network", "egress") if key in config
+    ]
+    if not explicit:
+        return True
+    if any(type(value) is not bool for value in explicit):
+        return True
+    if any(explicit):
+        return True
+    return _behavioral_network_triggers(config)
 
 
 def _behavioral_network_triggers(config: dict[str, Any]) -> bool:

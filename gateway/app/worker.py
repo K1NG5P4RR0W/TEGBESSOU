@@ -45,6 +45,10 @@ from app.execution.arq_adapter import (
     AGENT_TASK_CANCEL_PREFIX,
     _agent_context_key,
 )
+from app.execution.module_registry import (
+    KNOWN_NETWORK_MODULE_IDS,
+    requires_network_from_config,
+)
 from app.execution.worker_resilience import (
     ResilientWorker,
     resume_refusal_reason,
@@ -53,10 +57,18 @@ from app.execution.worker_tool_adapter import WorkerToolAdapter
 from app.modules.recon_m1_osint import OSINTModule
 from app.modules.recon_m2_subdomains import SubdomainModule
 from app.security.agent_permissions import AgentPermissionError, AgentPermissions
-from app.security.egress_lock import fencing_current
+from app.security.egress_lock import fencing_current, log_fencing_refusal
+
+logger = logging.getLogger(__name__)
 
 _CANCEL_POLL_SECONDS = 0.2
 _MAX_STDOUT_BYTES = 64 * 1024
+
+# DEC-013 TC-5 : seuls ces binaires triviaux (aucun trafic possible) peuvent
+# relever de l'exemption locale de `run_noop` — la liste construite par
+# `POST /tasks/noop` (`echo`/`id`/`sleep`). Tout autre argv passé à
+# `run_noop` est classé réseau et exige un fencing vérifiable.
+_LOCAL_NOOP_BINARIES = frozenset({"echo", "id", "sleep", "true", "false"})
 
 # Tâches de coupure de groupe planifiées en arrière-plan (cas annulation :
 # voir `_schedule_group_kill`). Référence forte obligatoire — asyncio ne
@@ -132,11 +144,30 @@ async def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
     await proc.wait()
 
 
+def _noop_requires_network(args: object) -> bool:
+    """DEC-013 TC-1/TC-5 : `run_noop` n'est local que pour un argv trivial
+    contrôlé (binaire allowlisté). Tout le reste — argv vide, non-typé,
+    binaire inconnu — est classé réseau (fencing obligatoire)."""
+    if not isinstance(args, list) or not args or not all(isinstance(a, str) for a in args):
+        return True
+    return args[0].rsplit("/", 1)[-1] not in _LOCAL_NOOP_BINARIES
+
+
+def _fencing_epoch(fencing: object) -> object:
+    if isinstance(fencing, dict):
+        epoch = fencing.get("epoch")
+        if isinstance(epoch, int) and not isinstance(epoch, bool):
+            return epoch
+    return None
+
+
 async def _run_subprocess(
     ctx: dict[str, Any],
     args: list[str],
     timeout_seconds: float,
     fencing: dict[str, Any] | None = None,
+    *,
+    requires_network: bool = True,
 ) -> dict[str, Any]:
     """Exécute une commande (args typés) et renvoie un résultat normalisé.
 
@@ -167,13 +198,30 @@ async def _run_subprocess(
             "error": refusal,
         }
 
-    if fencing is not None and not await fencing_current(redis, fencing):
+    # DEC-013 TC-2/TC-4/TC-6 — autorité finale du worker : toute tâche
+    # classée réseau exige un fencing présent ET courant MAINTENANT
+    # (Redis injoignable => fencing_current False => refus). `None`
+    # n'est jamais valide pour une tâche réseau, y compris après un
+    # redémarrage worker (l'historique mémoire de perte ne fait pas foi).
+    # Seule la classification locale contrôlée (TC-1/TC-5) exempte.
+    if requires_network and not await fencing_current(redis, fencing):
+        reason = "fencing_missing" if fencing is None else "fencing_lost"
+        log_fencing_refusal(
+            logger,
+            component="worker._run_subprocess",
+            engagement_id=(
+                fencing.get("engagement_id") if isinstance(fencing, dict) else None
+            ),
+            epoch=_fencing_epoch(fencing),
+            task_id=job_id,
+            reason=reason,
+        )
         return {
             "status": "failed",
             "stdout": "",
             "exit_code": None,
             "duration_ms": 0,
-            "error": "fencing_lost: bail Egress invalide ou périmé avant exécution",
+            "error": f"{reason}: fencing Egress absent, invalide ou périmé avant exécution",
         }
 
     try:
@@ -192,7 +240,9 @@ async def _run_subprocess(
             "error": f"exécutable introuvable ou refusé : {exc}",
         }
     comm_task: asyncio.Task[tuple[bytes, bytes | None]] = asyncio.ensure_future(proc.communicate())
-    watch_task: asyncio.Task[str] = asyncio.ensure_future(_watch_stop(redis, key, fencing))
+    watch_task: asyncio.Task[str] = asyncio.ensure_future(
+        _watch_stop(redis, key, fencing if requires_network else None)
+    )
     try:
         done, _pending = await asyncio.wait(
             {comm_task, watch_task}, timeout=timeout_seconds, return_when=asyncio.FIRST_COMPLETED
@@ -251,8 +301,22 @@ async def run_noop(
     timeout_seconds: float = 5.0,
     fencing: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """E1 : commande locale triviale et sûre, aucun réseau externe."""
-    return await _run_subprocess(ctx, args, timeout_seconds, fencing)
+    """E1 : commande locale triviale et sûre, aucun réseau externe.
+
+    DEC-013 : l'exemption locale n'est reconnue que pour un argv trivial
+    allowlisté (`_noop_requires_network`) ; tout autre argv est réseau
+    et exige un fencing vérifiable — vérifié ici, autorité finale.
+    """
+    requires_network = _noop_requires_network(args)
+    if not requires_network:
+        logger.info(
+            "egress.fencing.exempt component=worker.run_noop task=%s "
+            "reason=local_pure_classification",
+            ctx.get("job_id"),
+        )
+    return await _run_subprocess(
+        ctx, args, timeout_seconds, fencing, requires_network=requires_network
+    )
 
 
 async def run_tool(
@@ -448,6 +512,10 @@ async def run_agent_task(
     # 8. Vérifier les outils demandés
     module_id = task.input.get("module_id")
     module_config = task.input.get("module_config", {})
+    if not isinstance(module_config, dict):
+        # DEC-013 : config absente/malformée = réseau (classification), jamais
+        # un crash ni une exemption. {} reclasse réseau ci-dessous.
+        module_config = {}
     requested_tools = module_config.get("tools", [])
     for tool in requested_tools:
         if tool not in permissions.allowed_tools:
@@ -455,23 +523,59 @@ async def run_agent_task(
                 task_id, task.agent_id, task.engagement_id, f"Outil non autorisé: {tool}"
             )
 
-    # 8bis. Fencing Egress (B5.2.1.7) : si le parent porte un fencing, il
-    # doit être courant **maintenant** (Redis injoignable => refus).
-    # Sans fencing (chemin legacy sans verrou), comportement historique.
+    # 8bis. Classification + fencing Egress (DEC-013 TC-1/TC-2, autorité
+    # finale du worker) : la nature réseau est RECALCULÉE ici depuis la
+    # `module_config` portée par la tâche avec la règle C-R1a unique
+    # (`requires_network_from_config`) — jamais crue sur un booléen libre
+    # de l'appelant (`egress_requires_network`/`requires_network` dans
+    # l'input sont ignorés). Les modules réseau connus le sont par
+    # construction. Absent/ambigu/non-booléen => réseau => fencing
+    # présent, cohérent avec l'engagement de la tâche et courant
+    # MAINTENANT (Redis injoignable => refus). Exemption locale
+    # uniquement si la classification contrôlée dit explicitement local
+    # de façon cohérente (TC-5), journalisée.
     fencing = task.input.get("egress_fencing")
-    if fencing is not None:
+    _module_id_eff = module_id or task.module_id
+    agent_requires_network = _module_id_eff in KNOWN_NETWORK_MODULE_IDS or (
+        requires_network_from_config(module_config)
+    )
+    if agent_requires_network:
         if not isinstance(fencing, dict) or fencing.get("engagement_id") != str(
             task.engagement_id
         ):
+            log_fencing_refusal(
+                logger,
+                component="worker.run_agent_task",
+                engagement_id=task.engagement_id,
+                epoch=_fencing_epoch(fencing),
+                task_id=task.id,
+                reason="fencing_missing_or_engagement_mismatch",
+            )
             return _agent_result_error(
                 task_id, task.agent_id, task.engagement_id,
-                "fencing Egress incohérent avec l'engagement de la tâche",
+                "fencing Egress absent ou incohérent avec l'engagement de la tâche "
+                "(DEC-013 : exécution réseau refusée, fail-closed)",
             )
         if not await fencing_current(redis, fencing):
+            log_fencing_refusal(
+                logger,
+                component="worker.run_agent_task",
+                engagement_id=task.engagement_id,
+                epoch=_fencing_epoch(fencing),
+                task_id=task.id,
+                reason="fencing_lost",
+            )
             return _agent_result_error(
                 task_id, task.agent_id, task.engagement_id,
                 "fencing Egress invalide ou périmé : exécution refusée (fail-closed)",
             )
+    else:
+        logger.info(
+            "egress.fencing.exempt component=worker.run_agent_task engagement=%s "
+            "task=%s reason=local_pure_classification",
+            task.engagement_id,
+            task.id,
+        )
 
     # 9. Gate local adossé aux permissions du parent (déjà autorisées par la
     # Gateway) : les modules exigent un gate pour chaque outil ; celui-ci
@@ -587,7 +691,14 @@ async def run_agent_task(
     # Exécuter avec surveillance kill-switch/annulation
     exec_task = asyncio.create_task(_execute_module())
     watch_task = asyncio.create_task(
-        _watch_agent_cancel(redis, cancel_key, global_kill_key, fencing)
+        _watch_agent_cancel(
+            redis,
+            cancel_key,
+            global_kill_key,
+            fencing
+            if agent_requires_network and isinstance(fencing, dict)
+            else None,
+        )
     )
 
     try:

@@ -21,6 +21,15 @@ from app.models.tables import (
     ModuleRegistry,
     User,
 )
+from app.security.egress_lock import LockLease
+
+
+def _lease() -> LockLease:
+    # DEC-013 : modules réseau sous cycle simulé => bail pré-acquis requis.
+    eng = uuid.uuid4()
+    return LockLease(
+        engagement_id=eng, epoch=1, token=f"{eng}:1:test-lease", lease_ms=30_000
+    )
 
 
 @pytest.fixture
@@ -39,7 +48,7 @@ def phase_runner(session: AsyncSession, adapter):
         session,
         adapter,
         ModuleRegistryService(session),
-        allow_legacy_jobspec=True, egress_policy_cycle_available=True,
+        allow_legacy_jobspec=True, egress_policy_cycle_available=True, egress_lease=_lease(),
     )
 
 
@@ -55,7 +64,7 @@ def workflow_engine(session: AsyncSession, adapter):
             session,
             InMemoryAdapter(),
             ModuleRegistryService(session),
-            allow_legacy_jobspec=True, egress_policy_cycle_available=True,
+            allow_legacy_jobspec=True, egress_policy_cycle_available=True, egress_lease=_lease(),
         ),
         workflows_dir=workflows_dir,
     )
@@ -98,7 +107,7 @@ phases:
             session,
             InMemoryAdapter(),
             ModuleRegistryService(session),
-            allow_legacy_jobspec=True, egress_policy_cycle_available=True,
+            allow_legacy_jobspec=True, egress_policy_cycle_available=True, egress_lease=_lease(),
         ),
         workflows_dir=Path(tmpdir) / "flows",
     )
@@ -574,6 +583,7 @@ class TestP1b3cEdgeCases:
             (flows_dir / "empty.yaml").write_text("version: '1.0'\nphases: []\n")
 
             from app.execution.workflow_engine import WorkflowEngine
+
             engine = WorkflowEngine(
                 session,
                 InMemoryAdapter(),
@@ -582,7 +592,8 @@ class TestP1b3cEdgeCases:
                     session,
                     InMemoryAdapter(),
                     ModuleRegistryService(session),
-                    allow_legacy_jobspec=True, egress_policy_cycle_available=True,
+                    allow_legacy_jobspec=True,
+                    egress_policy_cycle_available=True, egress_lease=_lease(),
                 ),
                 workflows_dir=flows_dir,
             )

@@ -39,6 +39,11 @@ class JobSpec:
     args_json: dict[str, Any]
     timeout_seconds: float
     phase: str
+    # DEC-013 TC-2/TC-6 : fencing Egress `{engagement_id, epoch, token}`
+    # porté par le détenteur du bail, vérifié à l'admission par
+    # l'adaptateur et revérifié par le worker. None = absent => refus
+    # pour toute tâche classée réseau (jamais une exemption valide).
+    fencing: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)

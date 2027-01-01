@@ -417,8 +417,40 @@ class PhaseRunner:
             # L'audit ne doit jamais masquer ni casser le verrou lui-même.
             return
 
-    async def _assert_egress_lease_current(self) -> None:
-        handle = self._active_lease_handle
+    def _effective_lease_handle(self) -> EgressLeaseHandle | None:
+        """Handle actif, ou bail pré-acquis (S4) pas encore installé par
+        `run_phase` (appels directs tests/harnais) — même autorité."""
+        if self._active_lease_handle is not None:
+            return self._active_lease_handle
+        if self._egress_lease is not None:
+            return EgressLeaseHandle(lease=self._egress_lease)
+        return None
+
+    async def _assert_egress_lease_current(
+        self, module: ModuleSpec | None = None
+    ) -> None:
+        handle = self._effective_lease_handle()
+        # DEC-013 TC-2/TC-6 (G4 refermé) : un module classé réseau qui a
+        # franchi la garde cycle (S5/R1) doit porter un bail ACTIF —
+        # l'absence de handle n'est plus un no-op silencieux. Sans cycle
+        # disponible, `_assert_network_allowed` a déjà refusé le réseau ;
+        # cette garde couvre le runner à cycle disponible (harnais,
+        # hooks injectés, futur câblage V1-E2) sans dépendre d'une constante.
+        if (
+            module is not None
+            and module.requires_network
+            and self._egress_policy_cycle_available
+            and handle is None
+        ):
+            logger.warning(
+                "egress.fencing.refused component=PhaseRunner._assert_egress_lease_current "
+                "module=%s reason=network_module_without_lease_handle",
+                module.id,
+            )
+            raise PhaseRunnerError(
+                f"module réseau {module.id} sans bail Egress actif : "
+                "fencing requis avant tout enqueue (DEC-013, fail-closed)"
+            )
         if handle is None or self._egress_lock is None:
             return
         if handle.is_lost:
@@ -1008,7 +1040,7 @@ class PhaseRunner:
         module = await self._fresh_module_spec(module)
         self._assert_network_allowed(module)
         # Fencing B5.2.1.6 : refuser tout enqueue si le bail est perdu.
-        await self._assert_egress_lease_current()
+        await self._assert_egress_lease_current(module)
         # 1. Construire context_ref déterministe pour la tâche
         # (format: agentctx:{engagement_id}:{agent_id}:{task_id})
         # On génère d'abord l'ID de tâche pour avoir le context_ref
@@ -1026,12 +1058,19 @@ class PhaseRunner:
         if scope_targets:
             task_input["target"] = scope_targets[0]
             task_input["targets"] = scope_targets
+        # DEC-013 TC-1 : classification portée par la tâche, dérivée de la
+        # config FRAÎCHE (`ModuleSpec.requires_network`, C-R1a) — jamais un
+        # booléen libre de l'appelant. L'adaptateur et le worker la
+        # RECALCULENT (défense en profondeur) ; ce stamp sert à la
+        # traçabilité (TC-7).
+        task_input["egress_requires_network"] = bool(module.requires_network)
         # Propagation du fencing vers le worker (vérification worker = B5.2.1.7).
-        if self._active_lease_handle is not None:
+        _handle = self._effective_lease_handle()
+        if _handle is not None:
             task_input["egress_fencing"] = {
                 "engagement_id": str(engagement_id),
-                "epoch": self._active_lease_handle.lease.epoch,
-                "token": self._active_lease_handle.lease.token,
+                "epoch": _handle.lease.epoch,
+                "token": _handle.lease.token,
             }
 
         # 3. Construire l'AgentTask finale avec l'ID et context_ref pré-générés
@@ -1317,6 +1356,7 @@ class PhaseRunner:
         self._assert_control_held()
         module = await self._fresh_module_spec(module)
         self._assert_network_allowed(module)
+        await self._assert_egress_lease_current(module)
         # Pour P1b.2, on valide que les outils existent dans le registre des wrappers
         # et on simule une exécution via l'adaptateur
         for tool_name in module.tools:
@@ -1339,6 +1379,15 @@ class PhaseRunner:
                 args_json={"args": [tool_name, target], "timeout_seconds": 60.0},
                 timeout_seconds=60.0,
                 phase=phase_name,
+                fencing=(
+                    {
+                        "engagement_id": str(engagement_id),
+                        "epoch": self._active_lease_handle.lease.epoch,
+                        "token": self._active_lease_handle.lease.token,
+                    }
+                    if self._active_lease_handle is not None
+                    else None
+                ),
             )
             job_id = await self._adapter.enqueue(spec)
             result = await self._adapter.get_result(job_id, timeout_seconds=5.0)

@@ -242,18 +242,25 @@ class EgressLock:
 async def fencing_current(redis_client: object, fencing: object) -> bool:
     """Vrai si le fencing transmis correspond encore au bail Redis courant.
 
-    ``fencing`` = dict ``{engagement_id, epoch, token}`` (mode legacy sans
-    verrou : ``None`` => True). Toute incohérence, absence de champ ou
-    indisponibilité Redis => False (fail-closed côté appelant).
+    ``fencing`` = dict ``{engagement_id, epoch, token}``. DEC-013 : ``None``
+    n'est JAMAIS un fencing valide (écart G1 refermé) — toute incohérence,
+    absence de champ, valeur non booléenne/cohérente ou indisponibilité
+    Redis => False (fail-closed côté appelant). L'exemption locale ne
+    passe pas par cette fonction : elle est décidée en amont par la
+    classification technique contrôlée (``ModuleSpec.requires_network``).
     """
     if fencing is None:
-        return True
+        return False
     if not isinstance(fencing, dict):
         return False
     token = fencing.get("token")
     engagement = fencing.get("engagement_id")
     epoch = fencing.get("epoch")
-    if not token or not engagement or epoch is None:
+    if not isinstance(token, str) or not token:
+        return False
+    if not isinstance(engagement, str) or not engagement:
+        return False
+    if isinstance(epoch, bool) or not isinstance(epoch, int):
         return False
     parts = str(token).split(":")
     if len(parts) < 3 or parts[0] != str(engagement) or parts[1] != str(epoch):
@@ -269,3 +276,28 @@ async def fencing_current(redis_client: object, fencing: object) -> bool:
 
 class EgressLockLostError(Exception):
     """Le bail invoqué n'est plus le détenteur courant (fencing expiré)."""
+
+
+def log_fencing_refusal(
+    logger: object,
+    *,
+    component: str,
+    engagement_id: object = None,
+    epoch: object = None,
+    task_id: object = None,
+    reason: str,
+) -> None:
+    """Journalise un refus de fencing (DEC-013 TC-7), sans jamais divulguer
+    le token ni le suffixe secret : engagement, epoch, tâche, composant et
+    motif uniquement. ``logger`` doit exposer ``warning(msg)``."""
+    warning = getattr(logger, "warning", None)
+    if not callable(warning):
+        return
+    warning(
+        "egress.fencing.refused component=%s engagement=%s epoch=%s task=%s reason=%s",
+        component,
+        engagement_id if engagement_id is not None else "-",
+        epoch if epoch is not None else "-",
+        task_id if task_id is not None else "-",
+        reason,
+    )

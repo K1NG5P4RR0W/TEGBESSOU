@@ -31,6 +31,8 @@ def arq_adapter() -> ArqAdapter:
 
 @pytest.fixture
 def valid_job_spec() -> JobSpec:
+    # DEC-013 : outil réseau => fencing requis, vérifié via Redis mocké
+    # (`_get_redis` du mock renvoie le token courant du pool mocké).
     return JobSpec(
         module="recon.m02_subdomains",
         tool="subfinder",
@@ -38,18 +40,34 @@ def valid_job_spec() -> JobSpec:
         args_json={"args": ["subfinder", "-d", "example.com"], "timeout_seconds": 60.0},
         timeout_seconds=60.0,
         phase="recon",
+        fencing={
+            "engagement_id": "11111111-1111-4111-8111-111111111111",
+            "epoch": 7,
+            "token": "11111111-1111-4111-8111-111111111111:7:tok",
+        },
     )
 
 
 @pytest.fixture
 def valid_agent_task() -> AgentTask:
+    # DEC-013 : m02 est réseau => fencing courant requis à l'admission.
+    eng = uuid.UUID("22222222-2222-4222-8222-222222222222")
     return AgentTask(
         id=uuid.uuid4(),
-        engagement_id=uuid.uuid4(),
+        engagement_id=eng,
         agent_id="recon",
         phase="recon",
         module_id="recon.m02_subdomains",
-        input={"target": "example.com", "targets": ["example.com"]},
+        input={
+            "target": "example.com",
+            "targets": ["example.com"],
+            "module_config": {"tools": ["subfinder"]},
+            "egress_fencing": {
+                "engagement_id": str(eng),
+                "epoch": 3,
+                "token": f"{eng}:3:tok-agent",
+            },
+        },
         context_ref=f"agentctx:{uuid.uuid4()}:recon:{uuid.uuid4()}",
         timeout_ms=60000,
     )
@@ -62,6 +80,9 @@ async def test_enqueue_job_spec_returns_uuid(
 ) -> None:
     mock_pool = arq_adapter._pool
     mock_pool.enqueue_job = AsyncMock()
+    mock_pool.redis.get = AsyncMock(
+        return_value="11111111-1111-4111-8111-111111111111:7:tok"
+    )
 
     job_id = await arq_adapter.enqueue(valid_job_spec)
     assert isinstance(job_id, uuid.UUID)
@@ -193,6 +214,9 @@ async def test_enqueue_agent_task_success(
 
     mock_redis = AsyncMock()
     mock_redis.exists = AsyncMock(return_value=1)
+    mock_redis.get = AsyncMock(
+        return_value=f"{valid_agent_task.engagement_id}:3:tok-agent"
+    )
 
     with patch.object(arq_adapter, '_get_redis', return_value=mock_redis):
         task_id = await arq_adapter.enqueue_agent_task(valid_agent_task)

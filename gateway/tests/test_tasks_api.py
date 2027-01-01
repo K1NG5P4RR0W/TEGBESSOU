@@ -256,15 +256,41 @@ async def test_subfinder_task_persists_discovered_assets(
     eid = await _create_active_engagement(client, token)
     await _add_scope(client, token, eid, kind="domain", value="example.com", disposition="in_scope")
 
+    # DEC-013 : l'enqueue legacy réseau sans fencing est refusé (409) ;
+    # la couverture parsing/persistance au poll ci-dessous seme la ligne
+    # et le job directement (chemin interne, fencing porté par le job).
     enq = await client.post(
         f"/engagements/{eid}/tasks/subfinder",
         headers=_auth(token),
         json={"target": "example.com"},
     )
-    assert enq.status_code == 201, enq.text
-    task_id = enq.json()["id"]
+    assert enq.status_code == 409, enq.text
+    schema_seed = await session.scalar(
+        text("SELECT schema_name FROM engagements WHERE id = :id"), {"id": uuid.UUID(eid)}
+    )
+    task_id = uuid.uuid4()
+    await create_queued_task(
+        session,
+        schema_seed,
+        task_id=task_id,
+        phase="recon",
+        tool="subfinder",
+        target="example.com",
+        args_json={"args": ["subfinder", "-d", "example.com"], "timeout_seconds": 60.0},
+    )
+    await append_audit(
+        session,
+        action="task.enqueue",
+        engagement_id=uuid.UUID(eid),
+        target="example.com",
+        params={"task_id": str(task_id), "tool": "subfinder"},
+    )
+    await session.commit()
 
     worker_redis = _fake_arq_pool(fake_redis_server)
+    await worker_redis.enqueue_job(
+        "run_subfinder", ["subfinder", "-d", "example.com"], 60.0, _job_id=str(task_id)
+    )
     w = arq_worker.Worker(
         functions=[run_subfinder], redis_pool=worker_redis, burst=True, poll_delay=0.05
     )
@@ -440,15 +466,40 @@ async def test_httpx_task_persists_discovered_assets(
     eid = await _create_active_engagement(client, token)
     await _add_scope(client, token, eid, kind="domain", value="example.com", disposition="in_scope")
 
+    # DEC-013 : enqueue legacy réseau sans fencing refusé (409) ; le
+    # parsing/persistance au poll est couvert par seed direct ci-dessous.
     enq = await client.post(
         f"/engagements/{eid}/tasks/httpx",
         headers=_auth(token),
         json={"target": "example.com"},
     )
-    assert enq.status_code == 201, enq.text
-    task_id = enq.json()["id"]
+    assert enq.status_code == 409, enq.text
+    schema_seed = await session.scalar(
+        text("SELECT schema_name FROM engagements WHERE id = :id"), {"id": uuid.UUID(eid)}
+    )
+    task_id = uuid.uuid4()
+    await create_queued_task(
+        session,
+        schema_seed,
+        task_id=task_id,
+        phase="recon",
+        tool="httpx",
+        target="example.com",
+        args_json={"args": ["httpx", "-u", "example.com"], "timeout_seconds": 30.0},
+    )
+    await append_audit(
+        session,
+        action="task.enqueue",
+        engagement_id=uuid.UUID(eid),
+        target="example.com",
+        params={"task_id": str(task_id), "tool": "httpx"},
+    )
+    await session.commit()
 
     worker_redis = _fake_arq_pool(fake_redis_server)
+    await worker_redis.enqueue_job(
+        "run_httpx", ["httpx", "-u", "example.com"], 30.0, _job_id=str(task_id)
+    )
     w = arq_worker.Worker(
         functions=[run_httpx], redis_pool=worker_redis, burst=True, poll_delay=0.05
     )

@@ -46,7 +46,7 @@ async def test_fencing_current_variants() -> None:
     token = f"{ENG}:7:abc123"
     await redis.set(LOCK_KEY, token)
     assert await fencing_current(redis, _fencing(token)) is True
-    assert await fencing_current(redis, None) is True  # legacy sans verrou
+    assert await fencing_current(redis, None) is False  # DEC-013 G1 : None jamais valide
     assert await fencing_current(redis, _fencing("mauvais")) is False
     assert await fencing_current(redis, _fencing(token, engagement=ENG2)) is False
     assert await fencing_current(redis, _fencing(token, epoch=8)) is False
@@ -110,6 +110,8 @@ async def test_fencing_loss_mid_run_kills_process_group_no_orphan() -> None:
 
 async def test_kill_switch_mid_run_kills_process() -> None:
     redis = fakeredis.aioredis.FakeRedis()
+    token = f"{ENG}:7:killed"
+    await redis.set(LOCK_KEY, token)
     ctx = {"redis": redis, "job_id": "job-killswitch"}
 
     async def _kill_soon() -> None:
@@ -117,7 +119,8 @@ async def test_kill_switch_mid_run_kills_process() -> None:
         await redis.set("system:kill_switch", "1")
 
     result, _ = await asyncio.gather(
-        run_tool(ctx, ["/bin/sleep", "37"], timeout_seconds=30.0), _kill_soon()
+        run_tool(ctx, ["/bin/sleep", "37"], timeout_seconds=30.0, fencing=_fencing(token)),
+        _kill_soon(),
     )
     assert result["status"] == "killed"
     assert result.get("error") == "kill_switch"
@@ -225,6 +228,15 @@ async def real_stack() -> AsyncIterator[tuple[str, subprocess.Popen[bytes]]]:
         redis_proc.wait(timeout=5)
 
 
+async def _set_real_lock(url: str, token: str) -> None:
+    """Pose le bail courant dans le Redis réel du harnais (DEC-013)."""
+    client = RealRedis.from_url(url)
+    try:
+        await client.set(LOCK_KEY, token)
+    finally:
+        await client.aclose()
+
+
 def _permissions() -> AgentPermissions:
     return AgentPermissions(
         egress_targets=["example.com"], egress_osint_sources=["api.hackertarget.com"],
@@ -237,8 +249,11 @@ async def test_real_arq_child_echo_via_worker_tool_adapter(
 ) -> None:
     url, _proc = real_stack
     permissions = _permissions()
+    token = f"{ENG}:7:child-ok"
+    await _set_real_lock(url, token)
     adapter = WorkerToolAdapter(
-        RedisSettings.from_dsn(url), permissions=permissions, fencing=None,
+        RedisSettings.from_dsn(url), permissions=permissions,
+        fencing=_fencing(token),
         parent_task_id=uuid.uuid4(), engagement_id=ENG,
     )
     try:
@@ -264,6 +279,8 @@ async def test_real_parent_m2_empty_tools_completes(
     from app.execution.arq_adapter import ArqAdapter
 
     url, _proc = real_stack
+    token = f"{ENG}:7:parent-m2"
+    await _set_real_lock(url, token)
     adapter = ArqAdapter(RedisSettings.from_dsn(url))
     parent_id = uuid.uuid4()
     task = AgentTask(
@@ -273,6 +290,7 @@ async def test_real_parent_m2_empty_tools_completes(
             "module_id": "recon.m02_subdomains", "target": "example.com",
             "targets": ["example.com"],
             "module_config": {"tools": [], "passive_only": True},
+            "egress_fencing": _fencing(token),
         },
         context_ref=AgentContext.reference_for(ENG, "recon", parent_id),
         timeout_ms=60_000,
@@ -295,8 +313,10 @@ async def test_real_parent_m2_empty_tools_completes(
 async def test_real_parent_with_stale_fencing_refused(
     real_stack: tuple[str, subprocess.Popen[bytes]],
 ) -> None:
-    """Parent portant un fencing périmé : refus explicite côté Worker, aucun module."""
+    """Parent portant un fencing périmé : refus à l'admission (DEC-013) ET,
+    par bypass direct du pool (chemin alternatif), refus côté Worker."""
     from app.agents.contracts import AgentContext, AgentTask, ScopeConfig
+    from app.execution.adapter import AdapterUnavailableError
     from app.execution.arq_adapter import ArqAdapter
 
     url, _proc = real_stack
@@ -321,7 +341,16 @@ async def test_real_parent_with_stale_fencing_refused(
     )
     await adapter.store_agent_context(context)
     try:
-        await adapter.enqueue_agent_task(task)
+        # Admission DEC-013 : refus avant enqueue.
+        with pytest.raises(AdapterUnavailableError, match="fencing"):
+            await adapter.enqueue_agent_task(task)
+        # Bypass TC-6 : enqueue direct dans le pool, sans passer par
+        # l'adaptateur — le worker (autorité finale) refuse quand même.
+        pool = await adapter._get_pool()
+        await pool.enqueue_job(
+            "run_agent_task", task.to_json(), task.timeout_ms / 1000.0,
+            _job_id=str(parent_id),
+        )
         result = await adapter.get_agent_result(parent_id, timeout_seconds=30.0)
         assert result.status.value == "failed"
         assert any("fencing" in e for e in result.errors)
@@ -334,8 +363,11 @@ async def test_real_child_cancel_no_orphan(
 ) -> None:
     """Annulation pendant get_result : le sous-job sleep est tué, pas d'orphelin."""
     url, _proc = real_stack
+    token = f"{ENG}:7:cancel-child"
+    await _set_real_lock(url, token)
     adapter = WorkerToolAdapter(
-        RedisSettings.from_dsn(url), permissions=_permissions(), fencing=None,
+        RedisSettings.from_dsn(url), permissions=_permissions(),
+        fencing=_fencing(token),
         parent_task_id=uuid.uuid4(), engagement_id=ENG,
     )
     try:

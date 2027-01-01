@@ -415,17 +415,27 @@ async def test_arq_adapter_enqueue_sends_no_keep_result_kwarg() -> None:
 
     redis_mock = AsyncMock()
     redis_mock.exists = AsyncMock(return_value=1)
+    eng = uuid.uuid4()
+    redis_mock.get = AsyncMock(return_value=f"{eng}:1:tok-s3")
     adapter._get_redis = AsyncMock(return_value=redis_mock)  # type: ignore[method-assign]
 
     from app.agents.contracts import AgentTask
 
     task = AgentTask(
         id=uuid.uuid4(),
-        engagement_id=uuid.uuid4(),
+        engagement_id=eng,
         agent_id="recon",
         phase="recon",
         module_id=M1,
-        input={"target": "example.com"},
+        input={
+            "target": "example.com",
+            # DEC-013 : M1 est réseau => fencing courant requis à l'admission.
+            "egress_fencing": {
+                "engagement_id": str(eng),
+                "epoch": 1,
+                "token": f"{eng}:1:tok-s3",
+            },
+        },
         context_ref=_Ctx.context_ref,
         timeout_ms=60000,
     )

@@ -261,10 +261,14 @@ async def test_fresh_unfenced_job_runs_normally_after_outage() -> None:
     REDIS_OUTAGE_TRACKER.note_outage_start(now_ms=1_000)
     REDIS_OUTAGE_TRACKER.note_outage_end(now_ms=2_000)
     redis = fakeredis.aioredis.FakeRedis()
+    token = f"{ENG}:1:fresh"
+    await redis.set(LOCK_KEY, token)
     ctx = {"redis": redis, "job_id": "fresh", "score": 3_000}
     try:
+        # DEC-013 : job réseau frais mais fencé — pas de faux positif de la
+        # garde de reprise, exécution normale.
         result = await run_tool(
-            ctx, ["/bin/echo", "fresh-ok"], timeout_seconds=10.0, fencing=None
+            ctx, ["/bin/echo", "fresh-ok"], timeout_seconds=10.0, fencing=_fencing(token)
         )
         assert result["status"] == "done"
         assert "fresh-ok" in result["stdout"]
@@ -308,9 +312,14 @@ async def test_run_subprocess_redis_down_kills_with_explicit_reason() -> None:
             raise ConnectionError("down")
 
     ctx = {"redis": Broken(), "job_id": "redis-down", "score": _FRESH_SCORE}
-    result = await run_tool(ctx, ["/bin/sleep", "37"], timeout_seconds=30.0)
-    assert result["status"] == "killed"
-    assert result.get("error") == "redis_unavailable"
+    # DEC-013 : Redis injoignable AVANT exécution => fencing non vérifiable
+    # => refus fail-closed explicite, aucun processus (plus fort que l'ancien
+    # killed/redis_unavailable, qui reste le chemin pendant l'exécution).
+    result = await run_tool(
+        ctx, ["/bin/sleep", "37"], timeout_seconds=30.0, fencing=_fencing(f"{ENG}:1:x")
+    )
+    assert result["status"] == "failed"
+    assert "fencing_lost" in (result.get("error") or "")
     assert _find_procs("sleep 37") == []
 
 
@@ -318,9 +327,11 @@ async def test_run_tool_cancelled_kills_process_group_no_orphan() -> None:
     """Annulation de la tâche (timeout arq / abort / arrêt worker) : le
     groupe de processus est coupé — aucun orphelin (B5.2.5.1)."""
     redis = fakeredis.aioredis.FakeRedis()
+    token = f"{ENG}:1:cancel-kill"
+    await redis.set(LOCK_KEY, token)
     ctx = {"redis": redis, "job_id": "cancel-kill", "score": _FRESH_SCORE}
     task = asyncio.create_task(
-        run_tool(ctx, ["/bin/sleep", "37"], timeout_seconds=30.0)
+        run_tool(ctx, ["/bin/sleep", "37"], timeout_seconds=30.0, fencing=_fencing(token))
     )
     try:
         assert await _wait_proc("sleep 37"), "le processus sleep n'a pas démarré"
@@ -644,12 +655,14 @@ async def test_integration_recovery_graceful_finalize_and_auto_resume(
         assert _find_procs("sleep 60") == [], "job interrompu réexécuté à l'aveugle"
 
         # reprise automatique : un nouveau job (enfilé après la reprise)
-        # aboutit normalement — sans redémarrage manuel du worker
+        # aboutit normalement — sans redémarrage manuel du worker.
+        # DEC-013 : job réseau fencé (bail reposé après redémarrage Redis).
+        await redis.set(LOCK_KEY, token)
         await pool.enqueue_job(
             "run_tool",
             ["/bin/echo", "recovery-ok"],
             10.0,
-            None,
+            _fencing(token),
             _job_id="b5251-job-after",
         )
         result_after = await _job_result(pool, "b5251-job-after", timeout_s=20.0)
@@ -670,37 +683,32 @@ async def test_integration_recovery_graceful_finalize_and_auto_resume(
 async def test_integration_stale_unfenced_job_explicitly_classified(
     stack: tuple[str, _RedisControl, subprocess.Popen[bytes], pathlib.Path],
 ) -> None:
-    """Job sans fencing enfilé avant une perte Redis dont la finalisation
-    n'a pas pu aboutir (panne > budget de réessai) : après reprise, il est
-    re-piqué puis REFUSÉ explicitement (pas de reprise réseau aveugle),
-    classé dans un état explicite — jamais relancé à l'aveugle."""
+    """Job sans fencing : DEC-013 le refuse AVANT toute exécution (le worker
+    ne lance jamais le processus), donc a fortiori aucune reprise aveugle
+    après une perte Redis. Après le cycle de perte/rétablissement, il reste
+    classé explicitement et n'est jamais ré-exécuté."""
     url, control, worker_proc, _log_path = stack
     pool = await create_pool(RedisSettings.from_dsn(url))
     try:
-        # job SANS fencing (chemin legacy), enfilé avant la perte
+        # job SANS fencing (chemin alternatif direct), enfilé avant la perte
         await pool.enqueue_job(
             "run_tool", ["/bin/sleep", "45"], 30.0, None, _job_id="b5251-job-stale"
         )
-        assert await _wait_proc("sleep 45")
+        # DEC-013 autorité finale : refus immédiat, aucun processus lancé.
+        result = await _job_result(pool, "b5251-job-stale", timeout_s=30.0)
+        assert result is not None, "job sans fencing jamais classé explicitement"
+        assert result.get("status") == "failed"
+        assert "fencing_missing" in str(result.get("error", ""))
+        assert _find_procs("sleep 45") == [], "job sans fencing exécuté à l'aveugle"
 
-        # perte prolongée (> budget de réessai de la finalisation ~6 s) :
-        # la finalisation du job interrompu épuise son réessai, le job
-        # reste en file (persistance AOF)
+        # perte prolongée puis rétablissement : aucune résurrection du job.
         control.stop()
         await asyncio.sleep(9.0)
         control.restart()
         assert await _wait_redis_up(url)
-
-        # le job est re-piqué après expiration de in_progress (job_timeout
-        # du lanceur 5 s + 10 s) puis refusé par la garde de reprise :
-        # résultat explicite, AUCUNE réexécution du processus
-        result = await _job_result(pool, "b5251-job-stale", timeout_s=30.0)
-        assert result is not None, (
-            "job traversé sans fencing jamais classé explicitement après reprise"
-        )
-        assert result.get("status") == "killed"
-        assert "resume_refused_redis_outage" in str(result.get("error", ""))
-        assert _find_procs("sleep 45") == [], "job sans fencing réexécuté à l'aveugle"
+        await asyncio.sleep(2.0)
+        assert _find_procs("sleep 45") == [], "job sans fencing réexécuté après reprise"
+        assert worker_proc.poll() is None
     finally:
         await pool.aclose()
 

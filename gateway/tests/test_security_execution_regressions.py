@@ -23,7 +23,18 @@ from app.security.agent_permissions import (
     ScopePermissionError,
     inject_permissions_into_args,
 )
+from app.security.egress_lock import LockLease
 from app.security.scope import ScopeRule
+
+
+def _lease() -> LockLease:
+    # DEC-013 : module réseau (m02) sous cycle déclaré => bail pré-acquis requis.
+    return LockLease(
+        engagement_id=ENGAGEMENT_ID,
+        epoch=1,
+        token=f"{ENGAGEMENT_ID}:1:test-lease",
+        lease_ms=30_000,
+    )
 
 ENGAGEMENT_ID = uuid.uuid4()
 SCOPE_RULES = [
@@ -255,6 +266,7 @@ async def test_phase_runner_gate_refusal_prevents_enqueue() -> None:
         MagicMock(),
         agent_task_gate=gate,
         egress_policy_cycle_available=True,
+        egress_lease=_lease(),
     )
 
     with pytest.raises(ScopePermissionError):
@@ -299,6 +311,7 @@ async def test_phase_runner_authorizes_once_before_single_enqueue() -> None:
         MagicMock(),
         agent_task_gate=gate,
         egress_policy_cycle_available=True,
+        egress_lease=_lease(),
     )
 
     await runner._execute_module_as_agent_task(

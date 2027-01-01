@@ -17,6 +17,7 @@ Redis conservé 24 h.
 
 from __future__ import annotations
 
+import logging
 import uuid
 from typing import Any
 
@@ -38,6 +39,19 @@ from app.execution.adapter import (
     JobSpec,
     JobTimeoutError,
 )
+from app.execution.module_registry import (
+    KNOWN_NETWORK_MODULE_IDS,
+    requires_network_from_config,
+)
+from app.security.egress_lock import fencing_current, log_fencing_refusal
+
+logger = logging.getLogger(__name__)
+
+# DEC-013 TC-1 : classification réseau côté gateway pour les JobSpec outillage.
+# Seul `noop` (argv trivial allowlisté côté worker) est local ; tout autre
+# outil — subfinder, httpx, tout outil générique `run_tool` — est réseau
+# par construction, quel que soit le booléen éventuellement fourni.
+_LOCAL_JOB_TOOLS = frozenset({"noop"})
 
 # Clés Redis pour stocker les contextes d'agent
 AGENT_CONTEXT_PREFIX = "agentctx:"
@@ -139,13 +153,49 @@ class ArqAdapter(ExecutionAdapter):
         if func_name is None:
             raise ValueError(f"Outil non supporté: {spec.tool}")
 
-        # Enqueue via arq
-        await pool.enqueue_job(
-            func_name,
-            spec.args_json.get("args", []),
-            spec.timeout_seconds,
-            _job_id=str(job_id),
-        )
+        # DEC-013 TC-2/TC-6 (admission) : tâche réseau (tout outil sauf
+        # `noop` local contrôlé) sans fencing présent+vérifié courant
+        # dans Redis => refus AVANT enqueue, jamais de job créé. Le
+        # worker revérifiera (autorité finale) ; l'absence de fencing
+        # n'est pas convertible en exemption par l'appelant.
+        if spec.tool not in _LOCAL_JOB_TOOLS:
+            redis_client = await self._get_redis()
+            if not await fencing_current(redis_client, spec.fencing):
+                log_fencing_refusal(
+                    logger,
+                    component="ArqAdapter.enqueue",
+                    engagement_id=(
+                        spec.fencing.get("engagement_id")
+                        if isinstance(spec.fencing, dict)
+                        else None
+                    ),
+                    epoch=(
+                        spec.fencing.get("epoch")
+                        if isinstance(spec.fencing, dict)
+                        else None
+                    ),
+                    task_id=job_id,
+                    reason="fencing_missing_or_lost",
+                )
+                raise AdapterUnavailableError(
+                    "fencing Egress requis et vérifiable pour une tâche réseau "
+                    "(DEC-013) : enqueue refusé, aucun job créé"
+                )
+            await pool.enqueue_job(
+                func_name,
+                spec.args_json.get("args", []),
+                spec.timeout_seconds,
+                spec.fencing,
+                _job_id=str(job_id),
+            )
+        else:
+            # Enqueue via arq (chemin local pur `noop`, DEC-013 TC-5)
+            await pool.enqueue_job(
+                func_name,
+                spec.args_json.get("args", []),
+                spec.timeout_seconds,
+                _job_id=str(job_id),
+            )
         return job_id
 
     def _tool_to_func(self, tool: str) -> str | None:
@@ -232,6 +282,46 @@ class ArqAdapter(ExecutionAdapter):
         exists = await redis.exists(context_key)
         if not exists:
             raise ValueError(f"Contexte agent introuvable pour {task.context_ref}")
+
+        # DEC-013 TC-1/TC-2 (admission) : classification RECALCULÉE ici
+        # depuis la `module_config` portée par la tâche (règle C-R1a
+        # unique) et les modules réseau connus — le booléen éventuel
+        # `egress_requires_network` de l'input (stamp PhaseRunner) n'est
+        # jamais cru seul. Tâche réseau sans fencing présent, cohérent
+        # avec l'engagement et courant dans Redis => refus avant enqueue.
+        _mod_id = task.module_id or task.input.get("module_id")
+        _requires_network = _mod_id in KNOWN_NETWORK_MODULE_IDS or (
+            requires_network_from_config(task.input.get("module_config"))
+        )
+        if _requires_network:
+            _fencing = task.input.get("egress_fencing")
+            if not isinstance(_fencing, dict) or _fencing.get("engagement_id") != str(
+                task.engagement_id
+            ):
+                log_fencing_refusal(
+                    logger,
+                    component="ArqAdapter.enqueue_agent_task",
+                    engagement_id=task.engagement_id,
+                    task_id=task.id,
+                    reason="fencing_missing_or_engagement_mismatch",
+                )
+                raise AdapterUnavailableError(
+                    "fencing Egress absent ou incohérent pour une tâche réseau "
+                    "(DEC-013) : enqueue refusé, aucun job créé"
+                )
+            if not await fencing_current(redis, _fencing):
+                log_fencing_refusal(
+                    logger,
+                    component="ArqAdapter.enqueue_agent_task",
+                    engagement_id=task.engagement_id,
+                    epoch=_fencing.get("epoch"),
+                    task_id=task.id,
+                    reason="fencing_lost",
+                )
+                raise AdapterUnavailableError(
+                    "fencing Egress invalide ou périmé pour une tâche réseau "
+                    "(DEC-013) : enqueue refusé, aucun job créé"
+                )
 
         # Enqueue la tâche agent (job_id stable = identifiant persistant
         # de la ligne agent_task, §7.1-4). `enqueue_job` retourne None si
