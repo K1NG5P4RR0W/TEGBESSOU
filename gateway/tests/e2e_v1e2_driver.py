@@ -851,6 +851,15 @@ async def cmd_revoke_postcommit_takeover(engagement_id: uuid.UUID) -> None:
             f"run_epoch={run_final.egress_epoch if run_final else '-'} "
             f"comp={comp_params[-1].get('compensation_result') if comp_params else 'absent'}"
         )
+        # Solde du run de test (comme le PhaseRunner réel) : le slot actif
+        # (engagement, phase) est libéré pour les scénarios suivants.
+        async with maker() as session:
+            run_final = await session.get(PhaseExecution, run_id)
+            if run_final is not None:
+                run_final.status = "failed"
+                run_final.error = "scénario runtime R3 — run de test soldé"
+                run_final.completed_at = dt.datetime.now(tz=dt.UTC)
+                await session.commit()
         if successor is not None:
             await lock.release(successor)
         await lock.release(handle_a)
