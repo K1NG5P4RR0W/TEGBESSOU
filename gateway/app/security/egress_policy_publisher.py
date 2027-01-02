@@ -173,6 +173,16 @@ class EgressPolicyPublisher:
                     f"fencing Egress : détenteur périmé, publication refusée : {exc}"
                 ) from exc
 
+        # R1-B2 (V1-E2-R1) : l'epoch du bail de fencing qui autorise la
+        # publication est porté par le document écrit (champ de TRANSPORT non
+        # signé — ni content_hash ni signature inchangés, contrat DEC-010
+        # gelé préservé). Le watcher le recopie dans l'accusé ; la Gateway le
+        # recroupe avec l'epoch du bail courant avant de finaliser. Le token
+        # brut n'est JAMAIS écrit (seul l'epoch non secret l'est).
+        document_policy = policy
+        if lease is not None:
+            document_policy = policy.model_copy(update={"fencing_epoch": lease.epoch})
+
         version_name = f"v{policy.policy_version}.yaml"
         engagement_name = str(policy.engagement_id)
         tmp_name: str | None = None
@@ -184,7 +194,7 @@ class EgressPolicyPublisher:
             base_fd = self._traverse_base(create=True)
             eng_fd = _open_dir(engagement_name, base_fd, create=True)
 
-            payload = (policy.model_dump_json(indent=2) + "\n").encode("utf-8")
+            payload = (document_policy.model_dump_json(indent=2) + "\n").encode("utf-8")
             tmp_name = f".{version_name}.{uuid.uuid4().hex}.tmp"
             tmp_fd = os.open(
                 tmp_name,

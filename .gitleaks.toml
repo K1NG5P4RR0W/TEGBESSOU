@@ -1,0 +1,24 @@
+# Configuration gitleaks — TEGBESSOU.
+#
+# Les règles par défaut sont CONSERVÉES intégralement ([extend] useDefault).
+# Cet ajout n'introduit qu'un allowlist ciblé de faux positifs certains ; il
+# n'affaiblit aucune détection de secret réel (aucun chemin ni aucune règle
+# n'est désactivé : seule la valeur exacte ci-dessous est ignorée).
+
+title = "TEGBESSOU — gitleaks"
+
+[extend]
+useDefault = true
+
+# Faux positifs certain de la règle generic-api-key : le nom de type
+# Ed25519PrivateKey (classe publique de la bibliothèque Python cryptography)
+# employé comme annotation de type dans les tests. La règle générique (motif
+# « key: <valeur ≥ 16 car. ») traite ce nom de classe à tort comme une clé.
+# La valeur ciblée est un identifiant de classe, jamais une valeur secrète ;
+# le même motif existe déjà dans du code test commité que gitleaks detect (CI)
+# ne signale pas. Allowlist STRICTEMENT limitée à cette valeur de secret :
+# tout autre secret (même dans les tests) reste détecté.
+[allowlist]
+description = "Faux positifs generic-api-key : annotation de type Ed25519PrivateKey (bibliothèque cryptography) — jamais une valeur secrète"
+regexTarget = "secret"
+regexes = ['''^Ed25519PrivateKey$''']

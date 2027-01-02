@@ -45,6 +45,7 @@ from __future__ import annotations
 # (nginx/pgrep) sans shell, argv construits depuis des valeurs validées.
 import argparse
 import datetime as dt
+import http.client
 import ipaddress
 import json
 import logging
@@ -53,6 +54,7 @@ import re
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import time
 import uuid
@@ -216,6 +218,11 @@ class EgressPolicyWatcher:
                 "policy_id": str(policy.policy_id),
                 "policy_version": policy.policy_version,
                 "content_hash": policy.content_hash,
+                # R1-B2 (V1-E2-R1) : epoch de fencing de l'autorité ayant
+                # publié la politique (recopié du document, champ non signé).
+                # La Gateway le recroupe avec l'epoch du bail courant avant de
+                # finaliser ; le token brut n'est jamais porté.
+                "fencing_epoch": policy.fencing_epoch,
                 "status": policy.status.value,
                 "outcome": outcome,
                 "reason": reason,
@@ -241,6 +248,10 @@ class EgressPolicyWatcher:
                     and existing.get("content_hash") == payload["content_hash"]
                     and existing.get("outcome") == outcome
                     and existing.get("reason") == reason
+                    # R1-B2 : un accusé d'une AUTRE autorité (epoch différent)
+                    # n'est jamais dédupliqué — il est réécrit pour refléter
+                    # l'autorité courante (jamais une preuve d'un ancien epoch).
+                    and existing.get("fencing_epoch") == payload["fencing_epoch"]
                 ):
                     return  # accusé identique déjà émis : pas de réécriture
             self._receipt_horizon += 1
@@ -301,6 +312,10 @@ class EgressPolicyWatcher:
             "policy_version": policy.policy_version if policy else None,
             "policy_id": str(policy.policy_id) if policy else None,
             "content_hash": policy.content_hash if policy else None,
+            # R1-B2 (V1-E2-R1) : epoch de fencing de l'état runtime appliqué
+            # (recopié de la politique activée) — l'état appliqué est lié à
+            # l'autorité qui a publié la politique.
+            "fencing_epoch": policy.fencing_epoch if policy else None,
             "expires_at": policy.expires_at.astimezone(dt.UTC).isoformat() if policy else None,
             "status": policy.status.value if policy else None,
         }
@@ -959,11 +974,281 @@ def _terminate_dnsmasq() -> None:
         raise EgressApplyError(f"redémarrage dnsmasq impossible : {exc}") from exc
 
 
-def _apply_runtime(policy: EgressPolicy | None, state_dir: Path) -> None:
+# --------------------------------------------------------------------------- #
+# R1-B1 (V1-E2-R1) — confirmation EFFECTIVE de l'application dataplane.       #
+#                                                                             #
+# Le reload nginx, le SIGTERM dnsmasq et l'existence des fichiers ne sont PAS #
+# une preuve d'application. La confirmation ci-dessous exige, de façon bornée #
+# dans le temps : nginx a rechargé (nouveaux workers), dnsmasq a redémarré    #
+# (nouveau pid) avec le fragment attendu, les services répondent, et les      #
+# règles effectives (maps + fragment + sondes deny) correspondent à la        #
+# politique attendue. Toute erreur / timeout / ambiguïté lève                 #
+# ``EgressApplyError`` : `_set_active` restaure l'état précédent et AUCUN     #
+# accusé positif n'est émis.                                                  #
+# --------------------------------------------------------------------------- #
+
+#: Timeout borné de confirmation (reload nginx + redémarrage supervisé de
+#: dnsmasq sont rapides ; au-delà, l'application est NON prouvée).
+_DATAPLANE_CONFIRM_TIMEOUT_SECONDS = 8.0
+_DATAPLANE_CONFIRM_POLL_SECONDS = 0.2
+_NGINX_PIDFILE = Path("/run/nginx.pid")
+_NGINX_HTTP_PORT = 8080
+_DNSMASQ_INTERNAL_PORT = 5354  # dnsmasq boucle locale du mode dynamique
+# Hôte de sonde jamais autorisé par aucune politique (TLD réservé RFC 2606,
+# jamais routable) : prouve le chemin deny sans générer de trafic amont.
+_DENY_PROBE_NAME = "egress-confirmation-probe.invalid"
+
+
+def _read_pid_file(path: Path) -> int | None:
+    """Lit un pidfile ; None si absent/illisible (jamais une erreur bloquante)."""
+    try:
+        return int(path.read_text(encoding="utf-8").strip())
+    except Exception:  # noqa: BLE001 — pidfile absent/obsolète = None
+        return None
+
+
+def _proc_child_pids(parent_pid: int) -> set[int]:
+    """PIDs enfants directs de `parent_pid` (scan /proc, portable Linux).
+
+    Sert à détecter le rechargement nginx : le maître relance de nouveaux
+    workers enfants après un reload réussi.
+    """
+    children: set[int] = set()
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return children
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/stat", "rb") as fh:
+                stat = fh.read().decode("ascii", errors="replace")
+            rpar = stat.rfind(")")
+            if rpar < 0:
+                continue
+            # après «) » : state, ppid, ...
+            ppid = int(stat[rpar + 2 :].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        if ppid == parent_pid:
+            children.add(int(entry))
+    return children
+
+
+def _current_dnsmasq_pid() -> int | None:
+    """Pid dnsmasq courant (pidfile s'il est vivant, sinon pgrep). None si
+    aucun processus. Un pidfile obsolète (pid mort) est ignoré — sinon la
+    détection de redémarrage comparatorait deux fois le même pid mort."""
+    pid = _read_pid_file(_DNSMASQ_PIDFILE)
+    if pid is not None and _pid_alive(pid):
+        return pid
+    try:
+        out = subprocess.run(  # noqa: S603, S607
+            ["pgrep", "-x", "dnsmasq"], capture_output=True, timeout=5, check=False
+        )
+    except Exception:  # noqa: BLE001
+        return None
+    if out.returncode != 0 or not out.stdout.strip():
+        return None
+    for line in out.stdout.decode().splitlines():
+        try:
+            candidate = int(line.strip())
+        except ValueError:
+            continue
+        if _pid_alive(candidate):
+            return candidate
+    return None
+
+
+def _build_dns_query(name: str) -> bytes:
+    """Requête DNS minimale A/IN (RD=1) pour `name` (stdlib seule)."""
+    tid = int.from_bytes(os.urandom(2), "big")
+    header = struct.pack("!HHHHHH", tid, 0x0100, 1, 0, 0, 0)
+    qname = b"".join(
+        bytes([len(label)]) + label.encode("ascii")
+        for label in name.split(".")
+        if label
+    )
+    return header + qname + b"\x00" + struct.pack("!HH", 1, 1)
+
+
+def _dns_probe_rcode(host: str, port: int, name: str, timeout: float) -> int | None:
+    """RCODE de la réponse DNS à une requête A/IN pour `name`, ou None si
+    pas de réponse. Une sonde sur un nom jamais autorisé ne déclenche aucun
+    trafic amont (dnsmasq répond REFUSED sans interroger l'amont)."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(timeout)
+    try:
+        sock.sendto(_build_dns_query(name), (host, port))
+        data, _ = sock.recvfrom(4096)
+    except OSError:
+        return None
+    finally:
+        sock.close()
+    if len(data) < 6:
+        return None
+    return int(struct.unpack("!H", data[2:4])[0]) & 0x0F
+
+
+def _http_probe_denied(host: str, port: int, denied_host: str, timeout: float) -> bool:
+    """Vrai si nginx refuse `denied_host` sur le port HTTP (403 +
+    ``X-Egress-Denied: 1``) — preuve que le filtrage Host est effectif. Un
+    nom jamais autorisé n'est jamais relayé (aucun trafic amont)."""
+    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        conn.request("GET", "/", headers={"Host": denied_host})
+        resp = conn.getresponse()
+        resp.read()
+        return resp.status == 403 and resp.getheader("X-Egress-Denied") == "1"
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        conn.close()
+
+
+def _expected_nginx_maps(policy: EgressPolicy | None) -> tuple[str, str]:
+    """Maps nginx attendues (même calcul que `_write_state`)."""
+    hosts: list[str] = []
+    if policy is not None:
+        hosts = sorted(set(policy.allowlist_a) | set(policy.allowlist_b))
+    return (
+        "".join(f"{h} 1;\n" for h in hosts),
+        "".join(f"{h} {h}:443;\n" for h in hosts),
+    )
+
+
+def _read_text_file(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+
+def _confirm_dataplane_applied(
+    policy: EgressPolicy | None,
+    state_dir: Path,
+    *,
+    fragment_text: str,
+    nginx_master: int | None,
+    nginx_workers_before: set[int],
+    dnsmasq_before: int | None,
+    timeout_seconds: float = _DATAPLANE_CONFIRM_TIMEOUT_SECONDS,
+    poll_seconds: float = _DATAPLANE_CONFIRM_POLL_SECONDS,
+) -> None:
+    """Confirme que le dataplane applique EFFECTIVEMENT `policy` (ou le deny).
+
+    Lève ``EgressApplyError`` sur la moindre erreur, timeout ou confirmation
+    ambiguë — `_set_active` restaure alors l'état précédent et aucun accusé
+    positif n'est émis. Borné dans le temps (`timeout_seconds`).
+    """
+    deadline = time.monotonic() + timeout_seconds
+    expected_hosts, expected_tls = _expected_nginx_maps(policy)
+
+    # Pré-requis fail-fast : configuration nginx valide (sans elle le reload
+    # ne peut pas avoir abouti).
+    test = subprocess.run(  # noqa: S603, S607
+        ["nginx", "-t", "-c", str(_NGINX_CONF)],
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    if test.returncode != 0:
+        raise EgressApplyError(
+            f"confirmation : nginx -t a échoué : {test.stderr.decode()[-300:]}"
+        )
+
+    # Attente bornée : TOUTES les conditions d'« application effective »
+    # doivent être réunies. Chaque tour revérifie l'ensemble (reprise des
+    # courses de redémarrage nginx/dnsmasq et des sondes) ; au timeout, la
+    # dernière condition non réunie est rapportée (diagnostic).
+    last_reason = "condition d'application dataplane non atteinte"
+    while time.monotonic() < deadline:
+        master = (
+            nginx_master
+            if nginx_master is not None
+            else _read_pid_file(_NGINX_PIDFILE)
+        )
+        if master is None or not _pid_alive(master):
+            last_reason = "maître nginx introuvable"
+            time.sleep(poll_seconds)
+            continue
+        # Règles effectives (maps nginx + fragment dnsmasq) == attendues.
+        if (
+            _read_text_file(state_dir / "allowed_hosts.map") != expected_hosts
+            or _read_text_file(state_dir / "allowed_tls_upstreams.map")
+            != expected_tls
+        ):
+            last_reason = "maps nginx effectives ≠ politique attendue"
+            time.sleep(poll_seconds)
+            continue
+        if _read_text_file(_DNSMASQ_DIR / "egress.conf") != fragment_text:
+            last_reason = "fragment dnsmasq effectif ≠ politique attendue"
+            time.sleep(poll_seconds)
+            continue
+        # Reload nginx réellement abouti : un nouveau worker enfant existe.
+        if not (_proc_child_pids(master) - nginx_workers_before):
+            last_reason = "reload nginx non prouvé (aucun nouveau worker)"
+            time.sleep(poll_seconds)
+            continue
+        # dnsmasq a redémarré (nouveau pid) : il a rechargé le conf-dir
+        # (donc le fragment attendu, écrit avant le redémarrage).
+        current_dnsmasq = _current_dnsmasq_pid()
+        if current_dnsmasq is None or current_dnsmasq == dnsmasq_before:
+            last_reason = "redémarrage dnsmasq non prouvé (pid inchangé/absent)"
+            time.sleep(poll_seconds)
+            continue
+        # Sondes opérationnelles (chemin deny, sans trafic amont) : dnsmasq
+        # refuse un nom jamais autorisé, nginx refuse un Host jamais autorisé.
+        # Une réponse ambiguë ou absente est un échec (jamais une ouverture).
+        dns_rcode = _dns_probe_rcode(
+            "127.0.0.1", _DNSMASQ_INTERNAL_PORT, _DENY_PROBE_NAME, 2.0
+        )
+        if dns_rcode != 5:  # 5 = REFUSED ; tout le reste (None, 0, ...) est ambigu
+            last_reason = (
+                f"dnsmasq ne refuse pas la cible de sonde "
+                f"(rcode={dns_rcode!r}, REFUSED attendu)"
+            )
+            time.sleep(poll_seconds)
+            continue
+        if not _http_probe_denied(
+            "127.0.0.1", _NGINX_HTTP_PORT, _DENY_PROBE_NAME, 3.0
+        ):
+            last_reason = (
+                "nginx ne refuse pas la cible de sonde HTTP "
+                "(403 X-Egress-Denied attendu)"
+            )
+            time.sleep(poll_seconds)
+            continue
+        return  # Application effective : tout est confirmé.
+
+    raise EgressApplyError(
+        f"confirmation : {last_reason} (timeout borné {timeout_seconds}s)"
+    )
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # existe mais appartient à un autre UID
+    except OSError:
+        return False
+    return True
+
+
+def _apply_runtime(policy: EgressPolicy | None, state_dir: Path) -> str:
     """Applique l'état activé : fragment DNS + reload nginx + restart dnsmasq.
 
     Lève EgressApplyError si une étape échoue : le watcher restaure alors
-    l'état runtime précédent, sans élargir la politique autorisée.
+    l'état runtime précédent, sans élargir la politique autorisée. Retourne
+    le fragment dnsmasq écrit (consommé par la confirmation R1-B1 via
+    `_apply_and_confirm`). La confirmation EFFECTIVE de l'application
+    n'est PAS faite ici : elle relève de `_apply_and_confirm` (câblé comme
+    `on_activate` en production) afin que cette pure fonction d'application
+    reste testable indépendamment.
     """
     dnsmasq_dir = _DNSMASQ_DIR
     dnsmasq_dir.mkdir(parents=True, exist_ok=True)
@@ -1012,6 +1297,32 @@ def _apply_runtime(policy: EgressPolicy | None, state_dir: Path) -> None:
     tmp.write_text(fragment_text, encoding="utf-8")
     os.replace(tmp, fragment)
     _terminate_dnsmasq()
+    return fragment_text
+
+
+def _apply_and_confirm(policy: EgressPolicy | None, state_dir: Path) -> None:
+    """Application runtime + confirmation EFFECTIVE du dataplane (R1-B1).
+
+    Câblé comme ``on_activate`` du watcher en production. La capture de
+    l'état PRÉ-application (workers nginx, pid dnsmasq) précède le reload /
+    redémarrage ; la confirmation suit et exige que nginx ait rechargé,
+    dnsmasq ait redémarré avec le fragment attendu, les services répondent et
+    les règles effectives correspondent à la politique. Un échec, un timeout
+    ou une confirmation ambiguë lève ``EgressApplyError`` : `_set_active`
+    restaure l'état précédent et AUCUN accusé positif n'est émis.
+    """
+    nginx_master = _read_pid_file(_NGINX_PIDFILE)
+    nginx_workers_before = _proc_child_pids(nginx_master) if nginx_master else set()
+    dnsmasq_before = _current_dnsmasq_pid()
+    fragment_text = _apply_runtime(policy, state_dir)
+    _confirm_dataplane_applied(
+        policy,
+        state_dir,
+        fragment_text=fragment_text,
+        nginx_master=nginx_master,
+        nginx_workers_before=nginx_workers_before,
+        dnsmasq_before=dnsmasq_before,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1072,7 +1383,7 @@ def main(argv: list[str] | None = None) -> int:
         state_dir,
         public_key=public_key,
         cutoff=SsKillCutoff(),
-        on_activate=lambda policy: _apply_runtime(policy, state_dir),
+        on_activate=lambda policy: _apply_and_confirm(policy, state_dir),
         receipts_dir=receipts_dir,
     )
     watcher.run_forever(interval_seconds=args.interval)

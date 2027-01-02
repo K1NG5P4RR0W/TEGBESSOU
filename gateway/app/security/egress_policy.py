@@ -171,6 +171,14 @@ class EgressPolicy(BaseModel):
     metadata: PolicyMetadata
     provenance: str = Field(min_length=1, max_length=256)
     scope_hash: str
+    # Identifiant NON secret de l'autorité ayant publié la politique :
+    # l'epoch du bail de fencing Redis (DEC-010/DEC-013) qui a autorisé la
+    # publication. Champ de TRANSPORT (jamais dans la représentation signée :
+    # il ne modifie ni ``content_hash`` ni la signature — contrat DEC-010
+    # gelé préservé). Le token brut n'est JAMAIS porté. Le watcher le recopie
+    # dans l'accusé et l'état runtime ; la Gateway le recroupe avec l'epoch du
+    # bail courant avant de finaliser une activation (V1-E2-R1, R1-B2).
+    fencing_epoch: int | None = None
     content_hash: str = ""
     signature: str = ""
 
@@ -212,6 +220,22 @@ class EgressPolicy(BaseModel):
             return value
         if not _HASH_RE.match(value or ""):
             raise ValueError("empreinte SHA-256 invalide (64 hex minuscules attendus)")
+        return value
+
+    @field_validator("fencing_epoch", mode="before")
+    @classmethod
+    def _check_fencing_epoch(cls, value: Any) -> Any:
+        # Epoch de fencing : entier positif (les epochs Redis démarrent à 1)
+        # ou None (politique publiée sans bail — cas test/harnais uniquement).
+        # Validateur `before` : un booléen (`True`) est rejeté AVANT la
+        # coercion pydantic bool→int, et jamais <= 0 — une epoch invalide est
+        # un refus (jamais une autorité implicite).
+        if value is None:
+            return value
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError(
+                "fencing_epoch doit être un entier positif (epoch de fencing) ou None"
+            )
         return value
 
     @field_validator("signature")

@@ -647,6 +647,32 @@ async def test_cycle_activate_revoke_full_chain(cycle_env: _CycleEnv) -> None:
     await env.lock.release(handle)
 
 
+async def test_cycle_activation_receipt_anchored_to_lease_epoch(cycle_env: _CycleEnv) -> None:
+    """R1-B2 (V1-E2-R1) : l'accusé d'activation écrit sur le volume partagé est
+    ancré à l'epoch du bail qui a publié la politique (publisher → watcher →
+    accusé). La Gateway pourra ainsi recoucher cet epoch avec le bail courant
+    avant de finaliser."""
+    env = cycle_env
+    handle = await env.lock.acquire_with_watchdog(env.engagement.id, lease_ms=15_000)
+    assert handle is not None
+
+    activate_task = asyncio.create_task(
+        env.cycle.activate(env.engagement.id, handle.lease)
+    )
+    await _drive_watcher(env.watcher, 5.0)
+    await asyncio.wait_for(activate_task, timeout=8.0)
+
+    found = _receipts(env.receipts, env.engagement.id)
+    activated = [r for r in found if r["outcome"] == "activated"]
+    assert len(activated) == 1
+    assert activated[0]["fencing_epoch"] == handle.lease.epoch
+    # L'état runtime appliqué porte le même epoch.
+    state = json.loads((env.state / "active.json").read_text(encoding="utf-8"))
+    assert state["fencing_epoch"] == handle.lease.epoch
+
+    await env.lock.release(handle)
+
+
 def _select_log(engagement_id: uuid.UUID, version: int):
     from sqlalchemy import select
 

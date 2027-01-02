@@ -32,7 +32,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NoReturn, cast
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from redis.asyncio import Redis
@@ -121,6 +121,22 @@ class RevocationResult:
 
 def _utc_now() -> dt.datetime:
     return dt.datetime.now(tz=dt.UTC)
+
+
+def _fencing_epoch_mismatch(receipt_epoch: object, lease_epoch: int) -> bool:
+    """True si l'epoch porté par un accusé ne correspond PAS à l'epoch du bail
+    courant (ou est invalide : booléen, non-entier, <= 0, absent).
+
+    R1-B2 (V1-E2-R1) : comparaison d'ancrage fencing partagée par la
+    finalisation d'activation et la confirmation de révocation. Un epoch
+    invalide ou différent est toujours un désaccord (fail-closed) — jamais une
+    autorité implicite.
+    """
+    return (
+        isinstance(receipt_epoch, bool)
+        or not isinstance(receipt_epoch, int)
+        or receipt_epoch != lease_epoch
+    )
 
 
 def _read_receipt(path: Path) -> dict[str, Any] | None:
@@ -427,6 +443,76 @@ class EgressPolicyCycle:
         )
 
     # ------------------------------------------------------------------ #
+    # Ancrage fencing de la finalisation (R1-B2, V1-E2-R1)                #
+    # ------------------------------------------------------------------ #
+
+    async def _activation_fencing_rejection(
+        self, receipt: dict[str, Any] | None, lease: LockLease
+    ) -> str | None:
+        """Raison de refus de finalisation d'activation, ou ``None`` si la
+        finalisation est autorisée.
+
+        R1-B2 (V1-E2-R1) : la finalisation exige que l'accusé soit lié à
+        l'autorité (epoch) qui a publié la politique **et** que le bail soit
+        TOUJOURS courant au moment de la finalisation — pas seulement à la
+        publication. Un accusé d'une ancienne/autre autorité, un epoch
+        invalide, un bail perdu ou remplacé pendant l'attente, ou Redis
+        indisponible à la revérification ⇒ refus fail-closed (jamais une
+        activation finalisée sur un accusé d'un ancien epoch).
+        """
+        if receipt is None:
+            return f"accusé absent sous {self._activation_timeout}s"
+        epoch = receipt.get("fencing_epoch")
+        if _fencing_epoch_mismatch(epoch, lease.epoch):
+            return (
+                f"epoch de fencing de l'accusé ({epoch!r}) différent de l'epoch "
+                f"du bail ({lease.epoch}) — accusé d'une autre autorité"
+            )
+        if self._lock is not None:
+            try:
+                await self._lock.assert_current(lease)
+            except EgressLockLostError as exc:
+                return f"bail perdu ou remplacé pendant l'attente : {exc}"
+            except EgressLockUnavailable as exc:
+                return f"Redis indisponible à la revérification du bail : {exc}"
+        return None
+
+    async def _reject_activation(
+        self,
+        session: AsyncSession,
+        engagement_id: uuid.UUID,
+        policy: EgressPolicy,
+        lease: LockLease,
+        run_id: uuid.UUID | None,
+        *,
+        receipt_epoch: object,
+        reason: str,
+    ) -> NoReturn:
+        """Échec fermé d'activation : état de révocation `pending`, audit,
+        puis `EgressCycleError`. Ne retourne JAMAIS (NoReturn) : l'appelant
+        peut ensuite traiter `receipt` comme nécessairement présent."""
+        await self._set_run_revocation_state(engagement_id, "pending", run_id=run_id)
+        await append_audit(
+            session,
+            action="egress.policy.activation_unconfirmed",
+            engagement_id=engagement_id,
+            target=str(policy.policy_id),
+            params={
+                "policy_version": policy.policy_version,
+                "content_hash": policy.content_hash,
+                "timeout_seconds": self._activation_timeout,
+                "receipt_epoch": receipt_epoch,
+                "lease_epoch": lease.epoch,
+                "reason": reason,
+            },
+        )
+        await session.commit()
+        raise EgressCycleError(
+            f"activation de la politique Egress non confirmée "
+            f"({reason}) — échec fermé"
+        )
+
+    # ------------------------------------------------------------------ #
     # Clé Redis informative (§9.4 — JAMAIS une autorité)                  #
     # ------------------------------------------------------------------ #
 
@@ -491,28 +577,34 @@ class EgressPolicyCycle:
             receipt = await self._wait_activation_receipt(
                 engagement_id, policy, published_at
             )
+            # R1-B2 (V1-E2-R1) : la finalisation est conditionnée à l'ancrage
+            # fencing — epoch de l'accusé == epoch du bail ET bail toujours
+            # courant APRÈS l'attente. Timeout / accusé absent / accusé d'une
+            # autre autorité / bail perdu ou remplacé pendant l'attente ⇒
+            # échec fermé : la politique peut être sur le volume mais JAMAIS
+            # considérée activée ; l'appelant tentera la révocation.
             if receipt is None:
-                # Timeout / accusé absent / ambigu : échec fermé (§9.3). La
-                # politique peut être sur le volume mais JAMAIS considérée
-                # activée ; l'appelant tentera la révocation.
-                await self._set_run_revocation_state(
-                    engagement_id, "pending", run_id=run_id
-                )
-                await append_audit(
+                await self._reject_activation(
                     session,
-                    action="egress.policy.activation_unconfirmed",
-                    engagement_id=engagement_id,
-                    target=str(policy.policy_id),
-                    params={
-                        "policy_version": policy.policy_version,
-                        "content_hash": policy.content_hash,
-                        "timeout_seconds": self._activation_timeout,
-                    },
+                    engagement_id,
+                    policy,
+                    lease,
+                    run_id,
+                    receipt_epoch=None,
+                    reason=f"accusé absent sous {self._activation_timeout}s",
                 )
-                await session.commit()
-                raise EgressCycleError(
-                    f"activation de la politique Egress non confirmée par le sas "
-                    f"(accusé absent sous {self._activation_timeout}s) — échec fermé"
+            fencing_rejection = await self._activation_fencing_rejection(
+                receipt, lease
+            )
+            if fencing_rejection is not None:
+                await self._reject_activation(
+                    session,
+                    engagement_id,
+                    policy,
+                    lease,
+                    run_id,
+                    receipt_epoch=receipt.get("fencing_epoch"),
+                    reason=fencing_rejection,
                 )
 
             log_row.activated_at = _utc_now()
@@ -643,6 +735,42 @@ class EgressPolicyCycle:
                 policy_version=revocation.policy_version,
                 policy_id=revocation.policy_id,
             )
+
+        # R1-B2 (V1-E2-R1) : l'accusé de désactivation portant l'identité de
+        # la révocation publiée (deactivated_revoked / rejected) doit être lié
+        # à l'autorité (epoch) qui l'a émise. Un accusé d'un autre epoch n'est
+        # pas la preuve de la désactivation demandée ⇒ refus fermé (A4). Le
+        # cas `deactivated_expired` (expiration naturelle de la politique
+        # active pendant la fenêtre) porte l'epoch de la politique active et
+        # non de la révocation : hors de ce contrôle.
+        outcome = receipt.get("outcome")
+        if outcome in ("deactivated_revoked", "rejected"):
+            deact_epoch = receipt.get("fencing_epoch")
+            if _fencing_epoch_mismatch(deact_epoch, lease.epoch):
+                async with self._sessions() as session:
+                    await append_audit(
+                        session,
+                        action="egress.policy.revocation_failed",
+                        engagement_id=engagement_id,
+                        target=str(revocation.policy_id),
+                        params={
+                            "policy_version": revocation.policy_version,
+                            "reason": (
+                                f"epoch de l'accusé de désactivation "
+                                f"({deact_epoch!r}) ≠ epoch du bail ({lease.epoch})"
+                            ),
+                        },
+                    )
+                    await session.commit()
+                await self._set_run_revocation_state(
+                    engagement_id, "failed_incident", run_id=run_id
+                )
+                return RevocationResult(
+                    False,
+                    "accusé de désactivation d'un autre epoch — verrou conservé (A4)",
+                    policy_version=revocation.policy_version,
+                    policy_id=revocation.policy_id,
+                )
 
         async with self._sessions() as session:
             log_row = await session.scalar(
