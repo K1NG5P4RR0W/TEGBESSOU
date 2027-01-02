@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import json
+import os
 import pathlib
 import sys
 import uuid
@@ -33,8 +35,15 @@ from sqlalchemy import select
 from app.core.config import settings
 from app.core.db import make_engine, make_sessionmaker
 from app.execution.agent_registry import AgentRegistryService
-from app.models.tables import Engagement, EngagementModule, ModuleRegistry, ScopeEntry, User
-from app.security.egress_lock import EgressLock
+from app.models.tables import (
+    EgressPolicyLog,
+    Engagement,
+    EngagementModule,
+    ModuleRegistry,
+    ScopeEntry,
+    User,
+)
+from app.security.egress_lock import LOCK_KEY, EgressLock
 from app.security.egress_policy_activation import policy_active_key
 from app.security.egress_policy_generator import (
     EgressPolicyGenerationError,
@@ -536,6 +545,158 @@ async def cmd_epoch_negative(engagement_id: uuid.UUID) -> None:
         await engine.dispose()
 
 
+async def cmd_revoke_lease_replaced(engagement_id: uuid.UUID) -> None:
+    """R2-A (V1-E2-R2) — bail remplacé PENDANT l'attente de l'accusé de révocation.
+
+    Chaîne réelle : activation complète (accusé watcher réel), puis
+    `cycle.revoke` dont l'attente d'accusé est interceptée juste avant
+    consommation : le bail de A expire et un successeur (nouvel epoch)
+    prend le verrou. La finalisation administrative par A doit être
+    REFUSÉE (R2-A) : `confirmed=False`, `revoked_at` PG toujours NULL,
+    clé informative de A préservée (non supprimée par l'ancien détenteur).
+    Le deny dataplane, lui, est effectif (accusé réel obtenu).
+    """
+    maker, engine = _maker()
+    redis = ARedis.from_url(settings.redis_url)
+    successor = None
+    try:
+        lock = EgressLock(redis)
+        cycle = build_egress_policy_cycle(sessionmaker=maker, redis=redis, lock=lock)
+        if cycle is None:
+            print("RESULTAT:REFUSE revoke-lease-replaced cycle non câblé (fail-closed)")
+            return
+        handle = await lock.acquire_with_watchdog(engagement_id, lease_ms=15_000)
+        if handle is None:
+            print("RESULTAT:REFUSE revoke-lease-replaced verrou indisponible")
+            return
+        try:
+            activation = await cycle.activate(engagement_id, handle.lease)
+            original_wait = cycle._wait_deactivation_receipt
+
+            async def wait_then_replace(*args, **kwargs):
+                nonlocal successor
+                receipt = await original_wait(*args, **kwargs)
+                if receipt is not None:
+                    await redis.delete(LOCK_KEY)  # expiration du bail de A
+                    successor = await lock.acquire(engagement_id, lease_ms=15_000)
+                return receipt
+
+            cycle._wait_deactivation_receipt = wait_then_replace
+            result = await cycle.revoke(
+                engagement_id, handle.lease, active_policy=activation.policy
+            )
+            async with maker() as session:
+                row = await session.scalar(
+                    select(EgressPolicyLog).where(
+                        EgressPolicyLog.engagement_id == engagement_id,
+                        EgressPolicyLog.policy_version == result.policy_version,
+                    )
+                )
+                pg_null = row is not None and row.revoked_at is None
+            info_raw = await redis.get(policy_active_key(str(engagement_id)))
+            info_epoch = None
+            if info_raw is not None:
+                text = info_raw.decode() if isinstance(info_raw, bytes) else str(info_raw)
+                info_epoch = json.loads(text).get("epoch")
+            ok = (
+                successor is not None
+                and successor.lease.epoch != handle.lease.epoch
+                and not result.confirmed
+                and pg_null
+                and info_epoch == handle.lease.epoch
+            )
+            print(
+                f"RESULTAT:{'OK' if ok else 'REFUSE'} revoke-lease-replaced "
+                f"confirmed={result.confirmed} epoch_old={handle.lease.epoch} "
+                f"epoch_new={successor.lease.epoch if successor else '-'} "
+                f"info_epoch={info_epoch} pg_revoked_at_null={pg_null} "
+                f"reason={result.reason[:120]}"
+            )
+        finally:
+            if successor is not None:
+                await lock.release(successor)
+            await lock.release(handle)
+    finally:
+        await redis.aclose()
+        await engine.dispose()
+
+
+async def cmd_epoch_tamper(engagement_id: uuid.UUID) -> None:
+    """R2-B (V1-E2-R2) — altération contrôlée de `fencing_epoch` dans le document publié.
+
+    Le driver (conteneur Gateway, seul écrivain du volume) publie MANUELLEMENT
+    une politique signée SANS epoch (écriture directe du document, aucun
+    publisher) : le watcher réel doit la REJETER (accusé `rejected`, jamais
+    `activated`). L'epoch est ensuite restauré à l'epoch du bail courant dans
+    le même document : le watcher doit alors activer et émettre l'accusé
+    portant exactement cet epoch. Nettoyage par révocation du cycle réel.
+    """
+    maker, engine = _maker()
+    redis = ARedis.from_url(settings.redis_url)
+    try:
+        lock = EgressLock(redis)
+        cycle = build_egress_policy_cycle(sessionmaker=maker, redis=redis, lock=lock)
+        if cycle is None:
+            print("RESULTAT:REFUSE epoch-tamper cycle non câblé (fail-closed)")
+            return
+        handle = await lock.acquire(engagement_id, lease_ms=60_000)
+        if handle is None:
+            print("RESULTAT:REFUSE epoch-tamper verrou indisponible")
+            return
+        try:
+            osint = load_approved_osint_sources(OSINT_FILES)
+            async with maker() as session:
+                generator = EgressPolicyGenerator(session, approved_osint_sources=osint)
+                policy = await generator.generate_for_engagement(engagement_id, ttl=TTL)
+                await session.commit()
+            version = policy.policy_version
+            eng_dir = DYNAMIC / str(engagement_id)
+            eng_dir.mkdir(parents=True, exist_ok=True)
+            doc_path = eng_dir / f"v{version}.yaml"
+            doc = json.loads(policy.model_dump_json())
+            assert doc.get("fencing_epoch") is None
+            tmp_doc = eng_dir / f".v{version}.tamper.tmp"
+            tmp_doc.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp_doc, doc_path)
+            tmp_link = eng_dir / ".current.tamper.tmp"
+            if tmp_link.exists() or tmp_link.is_symlink():
+                tmp_link.unlink()
+            os.symlink(f"v{version}.yaml", tmp_link)
+            os.replace(tmp_link, eng_dir / "current")
+            await asyncio.sleep(7)
+            receipts_dir = pathlib.Path(settings.egress_receipts_dir)
+            activated_path = receipts_dir / f"receipt-{engagement_id}-v{version}-activated.json"
+            rejected_path = receipts_dir / f"receipt-{engagement_id}-v{version}-rejected.json"
+            phase1_no_positive = not activated_path.exists() and rejected_path.exists()
+            # Restauration de l'ancre (epoch du bail courant) dans le document.
+            doc["fencing_epoch"] = handle.lease.epoch
+            tmp_doc.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp_doc, doc_path)
+            phase2_ok = False
+            receipt_epoch = None
+            for _ in range(60):
+                if activated_path.exists():
+                    receipt_epoch = json.loads(
+                        activated_path.read_text(encoding="utf-8")
+                    ).get("fencing_epoch")
+                    phase2_ok = receipt_epoch == handle.lease.epoch
+                    break
+                await asyncio.sleep(1)
+            revoke_result = await cycle.revoke(engagement_id, handle.lease)
+            ok = phase1_no_positive and phase2_ok and revoke_result.confirmed
+            print(
+                f"RESULTAT:{'OK' if ok else 'REFUSE'} epoch-tamper "
+                f"phase1_sans_epoch_rejeté={phase1_no_positive} "
+                f"phase2_restauré_activé={phase2_ok} receipt_epoch={receipt_epoch} "
+                f"epoch_bail={handle.lease.epoch} revoke_confirmed={revoke_result.confirmed}"
+            )
+        finally:
+            await lock.release(handle)
+    finally:
+        await redis.aclose()
+        await engine.dispose()
+
+
 async def main() -> None:
     mode = sys.argv[1]
     if mode == "setup":
@@ -550,6 +711,10 @@ async def main() -> None:
         await cmd_stale_republish(uuid.UUID(sys.argv[2]))
     elif mode == "epoch-negative":
         await cmd_epoch_negative(uuid.UUID(sys.argv[2]))
+    elif mode == "revoke-lease-replaced":
+        await cmd_revoke_lease_replaced(uuid.UUID(sys.argv[2]))
+    elif mode == "epoch-tamper":
+        await cmd_epoch_tamper(uuid.UUID(sys.argv[2]))
     else:
         print(f"RESULTAT:REFUSE mode inconnu {mode}")
 

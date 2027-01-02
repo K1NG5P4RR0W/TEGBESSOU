@@ -451,6 +451,54 @@ def main() -> int:
     )
 
     # ------------------------------------------------------------------ #
+    # S4c — R2-A : bail remplacé pendant l'attente de l'accusé de       #
+    # révocation ⇒ finalisation administrative refusée par l'ancien     #
+    # propriétaire (PG non confirmée, clé informative préservée).       #
+    # ------------------------------------------------------------------ #
+    out = driver("revoke-lease-replaced", ENG_A, timeout=240)
+    record(
+        "S4c R2-A bail remplacé pendant révocation : finalisation refusée (fail-closed)",
+        "RESULTAT:OK revoke-lease-replaced" in out.stdout,
+        out.stdout.strip().splitlines()[-1] if out.stdout else out.stderr[-200:],
+    )
+
+    # ------------------------------------------------------------------ #
+    # S4d — R2-B : epoch retiré du document publié ⇒ watcher réel       #
+    # rejette (aucun accusé positif) ; epoch restauré ⇒ activation      #
+    # avec accusé portant exactement l'epoch du bail.                   #
+    # ------------------------------------------------------------------ #
+    out = driver("epoch-tamper", ENG_B, timeout=240)
+    record(
+        "S4d R2-B document altéré (epoch absent) rejeté, restauré activé",
+        "RESULTAT:OK epoch-tamper" in out.stdout,
+        out.stdout.strip().splitlines()[-1] if out.stdout else out.stderr[-200:],
+    )
+
+    # ------------------------------------------------------------------ #
+    # S4e — R2-B frontières de volume effectives (montages réels) :     #
+    # le sas ne peut pas écrire les politiques, la Gateway ne peut pas  #
+    # écrire les accusés. L'altération de l'epoch exige donc l'accès   #
+    # écrivain Gateway (domaine de confiance du publisher signataire). #
+    # ------------------------------------------------------------------ #
+    sas_write = compose(
+        "exec", "-T", "egress-gateway", "test", "-w", "/etc/egress/policy", timeout=60
+    )
+    gw_write_policy = compose(
+        "exec", "-T", "gateway", "test", "-w", "/etc/egress/dynamic", timeout=60
+    )
+    gw_write_receipts = compose(
+        "exec", "-T", "gateway", "test", "-w", "/etc/egress/receipts", timeout=60
+    )
+    record(
+        "S4e frontières volume : sas RO sur politiques, Gateway RW policy / RO receipts",
+        sas_write.returncode != 0
+        and gw_write_policy.returncode == 0
+        and gw_write_receipts.returncode != 0,
+        f"sas_policy_w={sas_write.returncode} gw_policy_w={gw_write_policy.returncode} "
+        f"gw_receipts_w={gw_write_receipts.returncode}",
+    )
+
+    # ------------------------------------------------------------------ #
     # S5 — E2E Run API officiel : lancement réseau → cycle → run soldé  #
     #       → journal PG (activation prouvée, révocation confirmée).    #
     # ------------------------------------------------------------------ #
