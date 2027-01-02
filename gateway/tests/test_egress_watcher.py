@@ -68,6 +68,9 @@ def make_policy(
         metadata=PolicyMetadata(generator="gateway:egress-policy-generator:v1"),
         provenance=f"gateway:egress-policy-generator:v1:engagement:{engagement_id}",
         scope_hash=compute_scope_hash(SCOPE),
+        # R2-B : policies de test ancrées (epoch positif) — le watcher
+        # exige désormais l'ancre d'autorité pour activer.
+        fencing_epoch=7,
     )
     return sign_policy(unsigned, private_key)
 

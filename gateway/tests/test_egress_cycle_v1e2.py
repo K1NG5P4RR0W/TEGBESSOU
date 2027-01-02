@@ -32,13 +32,20 @@ from app.execution.inmemory_adapter import InMemoryAdapter
 from app.execution.module_registry import ModuleRegistryService, ModuleSpec
 from app.execution.phase_runner import PhaseRunner
 from app.models.tables import (
+    AuditLog,
     EgressPolicyLog,
     Engagement,
     PhaseExecution,
     ScopeEntry,
     User,
 )
-from app.security.egress_lock import EgressLock, LockLease
+from app.security.egress_lock import (
+    LOCK_KEY,
+    EgressLock,
+    EgressLockLostError,
+    EgressLockUnavailable,
+    LockLease,
+)
 from app.security.egress_policy import (
     EgressPolicy,
     PolicyMetadata,
@@ -95,6 +102,7 @@ def _policy(
         metadata=PolicyMetadata(generator="gateway:egress-policy-generator:v1"),
         provenance=f"gateway:egress-policy-generator:v1:engagement:{engagement_id}",
         scope_hash=compute_scope_hash(SCOPE),
+        fencing_epoch=7,  # R2-B : ancre d'autorité requise par le watcher
     )
     return sign_policy(unsigned, private_key)
 
@@ -1158,3 +1166,216 @@ async def test_phase_runner_acquired_path_legacy_revoke_releases() -> None:
     again = await lock.acquire(engagement_id, lease_ms=5_000)
     assert again is not None
     await lock.release(again)
+
+
+# --------------------------------------------------------------------------- #
+# I — R2-A (V1-E2-R2) : finalisation de révocation sous fencing               #
+# --------------------------------------------------------------------------- #
+
+
+async def _activate_env(env: _CycleEnv) -> Any:
+    handle = await env.lock.acquire_with_watchdog(env.engagement.id, lease_ms=15_000)
+    assert handle is not None
+    task = asyncio.create_task(env.cycle.activate(env.engagement.id, handle.lease))
+    await _drive_watcher(env.watcher, 5.0)
+    activation = await asyncio.wait_for(task, timeout=8.0)
+    return handle, activation
+
+
+async def _audit_params(env: _CycleEnv, action: str) -> list[dict[str, Any]]:
+    from sqlalchemy import select
+
+    async with env.maker() as session:
+        rows = (
+            await session.scalars(
+                select(AuditLog).where(
+                    AuditLog.action == action,
+                    AuditLog.engagement_id == env.engagement.id,
+                )
+            )
+        ).all()
+    return [r.params_json or {} for r in rows]
+
+
+async def test_revoke_lease_replaced_during_wait_refused(cycle_env: _CycleEnv) -> None:
+    """R2-A central : l'accusé de désactivation arrive, MAIS le bail de A a
+    été remplacé (nouvel epoch) pendant l'attente — `revoke()` doit refuser
+    la finalisation administrative : aucun horodatage PG de confirmation,
+    clé informative préservée, incident audité, verrou conservé (A4)."""
+    env = cycle_env
+    handle, _activation = await _activate_env(env)
+    lease_a = handle.lease
+    replaced: dict[str, Any] = {}
+    original_wait = env.cycle._wait_deactivation_receipt  # type: ignore[attr-defined]
+
+    async def wait_then_replace(*args: Any, **kwargs: Any) -> Any:
+        receipt = await original_wait(*args, **kwargs)
+        if receipt is not None:
+            # Expiration + reprise par un successeur AVANT que revoke()
+            # ne consomme l'accusé (déterministe : même tâche, avant retour).
+            await env.redis.delete(LOCK_KEY)
+            replaced["handle"] = await env.lock.acquire(
+                env.engagement.id, lease_ms=15_000
+            )
+        return receipt
+
+    env.cycle._wait_deactivation_receipt = wait_then_replace  # type: ignore[method-assign]
+    revoke_task = asyncio.create_task(env.cycle.revoke(env.engagement.id, lease_a))
+    await _drive_watcher(env.watcher, 5.0)
+    result = await asyncio.wait_for(revoke_task, timeout=8.0)
+
+    assert replaced["handle"] is not None
+    assert replaced["handle"].lease.epoch != lease_a.epoch
+    assert result.confirmed is False
+    assert "bail perdu ou remplacé" in result.reason
+    # Effets réels : la ligne journal de la révocation n'est PAS confirmée.
+    async with env.maker() as session:
+        log = await session.scalar(_select_log(env.engagement.id, result.policy_version))
+        assert log is not None
+        assert log.revoked_at is None
+        assert log.deactivated_at is None
+    # Clé informative préservée (pas de suppression aveugle par l'ancien
+    # propriétaire).
+    raw = await env.redis.get(policy_active_key(str(env.engagement.id)))
+    assert raw is not None
+    assert json.loads(raw.decode())["epoch"] == lease_a.epoch
+    failures = await _audit_params(env, "egress.policy.revocation_failed")
+    assert any("bail perdu ou remplacé" in str(p.get("reason", "")) for p in failures)
+    assert not await _audit_params(env, "egress.policy.revoked")
+    await env.lock.release(replaced["handle"])
+
+
+async def test_revoke_redis_unavailable_at_recheck_refused(cycle_env: _CycleEnv) -> None:
+    """R2-A : Redis indisponible à la revérification post-accusé ⇒ refus
+    fail-closed (jamais de finalisation sur autorité invérifiable)."""
+    env = cycle_env
+    handle, _activation = await _activate_env(env)
+    original_wait = env.cycle._wait_deactivation_receipt  # type: ignore[attr-defined]
+
+    class BrokenLock:
+        async def assert_current(self, _lease: Any) -> None:
+            raise EgressLockUnavailable("redis down (test)")
+
+    async def wait_then_break(*args: Any, **kwargs: Any) -> Any:
+        receipt = await original_wait(*args, **kwargs)
+        if receipt is not None:
+            env.cycle._lock = BrokenLock()  # type: ignore[attr-defined]
+        return receipt
+
+    env.cycle._wait_deactivation_receipt = wait_then_break  # type: ignore[method-assign]
+    revoke_task = asyncio.create_task(env.cycle.revoke(env.engagement.id, handle.lease))
+    await _drive_watcher(env.watcher, 5.0)
+    result = await asyncio.wait_for(revoke_task, timeout=8.0)
+
+    assert result.confirmed is False
+    assert "Redis indisponible" in result.reason
+    async with env.maker() as session:
+        log = await session.scalar(_select_log(env.engagement.id, result.policy_version))
+        assert log is not None
+        assert log.revoked_at is None
+    assert await env.redis.get(policy_active_key(str(env.engagement.id))) is not None
+
+
+async def test_revoke_post_commit_lease_loss_compensated(cycle_env: _CycleEnv) -> None:
+    """R2-A course résiduelle : perte du bail entre la revérification
+    pré-commit et la confirmation finale ⇒ compensation PG explicite
+    (horodatages effacés), incident audité, clé informative intacte."""
+    env = cycle_env
+    handle, _activation = await _activate_env(env)
+    real_lock = env.lock
+
+    class CountingLock:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def assert_current(self, lease: Any) -> None:
+            self.calls += 1
+            if self.calls >= 5:  # 1 boucle + 2 publisher + 1 pré + 1 post
+                raise EgressLockLostError("bail perdu avant confirmation finale")
+            await real_lock.assert_current(lease)
+
+    counting = CountingLock()
+    env.cycle._lock = counting  # type: ignore[attr-defined]
+    revoke_task = asyncio.create_task(env.cycle.revoke(env.engagement.id, handle.lease))
+    await _drive_watcher(env.watcher, 5.0)
+    result = await asyncio.wait_for(revoke_task, timeout=8.0)
+
+    assert result.confirmed is False
+    assert "confirmation finale" in result.reason
+    async with env.maker() as session:
+        log = await session.scalar(_select_log(env.engagement.id, result.policy_version))
+        assert log is not None
+        assert log.revoked_at is None
+        assert log.deactivated_at is None
+    assert await env.redis.get(policy_active_key(str(env.engagement.id))) is not None
+    failures = await _audit_params(env, "egress.policy.revocation_failed")
+    assert any(p.get("stage") == "post_commit_compensation" for p in failures)
+    env.cycle._lock = real_lock  # type: ignore[attr-defined]
+    await env.lock.release(handle)
+
+
+async def test_clear_info_key_conditional_on_epoch(cycle_env: _CycleEnv) -> None:
+    """R2-A/R2-C : la suppression de la clé informative n'efface jamais la
+    clé d'un autre epoch (successeur) ni un payload illisible."""
+    env = cycle_env
+    key = policy_active_key(str(env.engagement.id))
+    await env.redis.set(
+        key, json.dumps({"engagement_id": str(env.engagement.id), "epoch": 99})
+    )
+    await env.cycle._clear_info_key(env.engagement.id, expected_epoch=7)  # type: ignore[attr-defined]
+    assert await env.redis.get(key) is not None  # préservée
+    await env.redis.set(key, "pas-du-json")
+    await env.cycle._clear_info_key(env.engagement.id, expected_epoch=99)  # type: ignore[attr-defined]
+    assert await env.redis.get(key) is not None  # illisible : préservée
+    await env.redis.set(key, json.dumps({"epoch": 7}))
+    await env.cycle._clear_info_key(env.engagement.id, expected_epoch=7)  # type: ignore[attr-defined]
+    assert await env.redis.get(key) is None  # epoch concordant : supprimée
+
+
+async def test_revocation_fencing_rejection_helper(cycle_env: _CycleEnv) -> None:
+    """R2-A unitaire : matrice de refus du helper (epoch, expiration,
+    bail courant) — correspondance avant autorité."""
+    env = cycle_env
+    lease = LockLease(env.engagement.id, epoch=7, token="t", lease_ms=1000)
+
+    class OkLock:
+        async def assert_current(self, _lease: Any) -> None:
+            return None
+
+    env.cycle._lock = OkLock()  # type: ignore[attr-defined]
+    ok = {"outcome": "deactivated_revoked", "fencing_epoch": 7}
+    assert (
+        await env.cycle._revocation_fencing_rejection(  # type: ignore[attr-defined]
+            ok, lease, active_policy=None
+        )
+        is None
+    )
+    bad = {"outcome": "deactivated_revoked", "fencing_epoch": 8}
+    assert "≠ epoch du bail" in str(
+        await env.cycle._revocation_fencing_rejection(  # type: ignore[attr-defined]
+            bad, lease, active_policy=None
+        )
+    )
+    absent = {"outcome": "rejected", "fencing_epoch": None}
+    assert (
+        await env.cycle._revocation_fencing_rejection(  # type: ignore[attr-defined]
+            absent, lease, active_policy=None
+        )
+        is not None
+    )
+    expired_ok = {"outcome": "deactivated_expired", "fencing_epoch": 3}
+    active = _policy(env.private_key, version=1)
+    active = active.model_copy(update={"fencing_epoch": 3})
+    assert (
+        await env.cycle._revocation_fencing_rejection(  # type: ignore[attr-defined]
+            expired_ok, lease, active_policy=active
+        )
+        is None
+    )
+    expired_bad = {"outcome": "deactivated_expired", "fencing_epoch": 4}
+    assert (
+        await env.cycle._revocation_fencing_rejection(  # type: ignore[attr-defined]
+            expired_bad, lease, active_policy=active
+        )
+        is not None
+    )

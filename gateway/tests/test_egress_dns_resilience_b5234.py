@@ -71,6 +71,7 @@ def make_policy(
         metadata=PolicyMetadata(generator="gateway:egress-policy-generator:v1"),
         provenance=f"gateway:egress-policy-generator:v1:engagement:{ENG}",
         scope_hash=compute_scope_hash(SCOPE),
+        fencing_epoch=7,  # R2-B : ancre d'autorité requise par le watcher
     )
     return sign_policy(unsigned, private_key)
 

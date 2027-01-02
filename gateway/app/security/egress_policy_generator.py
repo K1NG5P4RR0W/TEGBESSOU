@@ -233,6 +233,10 @@ def build_rollback_policy(
             f"{GENERATOR_ID}:rollback_of:{prior.policy_id}@v{prior.policy_version}"
         ),
         scope_hash=prior.scope_hash,
+        # R2-B : le rollback reprend l'ancre d'autorité de l'origine (le
+        # publisher la restampe à l'epoch du bail courant s'il publie sous
+        # fencing) — jamais une politique sans epoch publié sous bail.
+        fencing_epoch=prior.fencing_epoch,
     )
     return sign_policy(unsigned, private_key)
 

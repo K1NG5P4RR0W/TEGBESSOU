@@ -82,6 +82,7 @@ def make_policy(
         metadata=PolicyMetadata(generator="gateway:egress-policy-generator:v1"),
         provenance=f"gateway:egress-policy-generator:v1:engagement:{ENG}",
         scope_hash=compute_scope_hash(SCOPE),
+        fencing_epoch=7,  # R2-B : ancre d'autorité requise par le watcher
     )
     return sign_policy(unsigned, private_key)
 
@@ -155,6 +156,7 @@ def test_model_rejects_entry_present_in_both_a_and_b(
         metadata=PolicyMetadata(generator="gateway:egress-policy-generator:v1"),
         provenance=f"gateway:egress-policy-generator:v1:engagement:{ENG}",
         scope_hash=compute_scope_hash(SCOPE),
+        fencing_epoch=7,  # R2-B : ancre d'autorité requise par le watcher
     )
     with pytest.raises(EgressPolicyError, match="A et en B"):
         validate_policy(
@@ -182,6 +184,7 @@ def test_model_rejects_wildcard_in_b(private_key: Ed25519PrivateKey) -> None:
         metadata=PolicyMetadata(generator="gateway:egress-policy-generator:v1"),
         provenance=f"gateway:egress-policy-generator:v1:engagement:{ENG}",
         scope_hash=compute_scope_hash(SCOPE),
+        fencing_epoch=7,  # R2-B : ancre d'autorité requise par le watcher
     )
     validate_policy(
         sign_policy(unsigned, private_key),
@@ -285,6 +288,7 @@ def test_wildcard_outside_scope_is_rejected_before_the_fragment(
         metadata=PolicyMetadata(generator="gateway:egress-policy-generator:v1"),
         provenance=f"gateway:egress-policy-generator:v1:engagement:{ENG}",
         scope_hash=compute_scope_hash(SCOPE),
+        fencing_epoch=7,  # R2-B : ancre d'autorité requise par le watcher
     )
     with pytest.raises(EgressPolicyError, match="hors scope"):
         validate_policy(

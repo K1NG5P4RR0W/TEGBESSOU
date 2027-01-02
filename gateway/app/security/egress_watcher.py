@@ -139,6 +139,7 @@ class EgressPolicyWatcher:
         on_activate: Callable[[EgressPolicy | None], None] | None = None,
         cutoff: Callable[[EgressPolicy, str], None] | None = None,
         receipts_dir: Path | None = None,
+        require_fencing_epoch: bool = True,
     ) -> None:
         self._policy_dir = policy_dir
         self._state_dir = state_dir
@@ -147,6 +148,13 @@ class EgressPolicyWatcher:
         self._on_activate = on_activate
         self._cutoff = cutoff
         self._receipts_dir = receipts_dir
+        # R2-B (V1-E2-R2) : par défaut, une politique SANS epoch de fencing
+        # (absent — invalide déjà rejeté par le modèle à la lecture) ne
+        # peut jamais produire d'accusé positif d'activation ni ouvrir le
+        # dataplane : l'epoch est l'ancre d'autorité de la publication.
+        # `main()` (production) conserve l'exigence explicite ; seul un
+        # harnais historique peut la relâcher en connaissance de cause.
+        self._require_fencing_epoch = require_fencing_epoch
         self._receipt_horizon = self._read_receipt_horizon()
         self._active: EgressPolicy | None = None
         self._floor: _Floor | None = self._read_floor()
@@ -455,6 +463,15 @@ class EgressPolicyWatcher:
             verify_policy_signature(policy, self._public_key)
         except Exception as exc:
             return f"signature/hash invalide : {exc}"
+        # R2-B (V1-E2-R2) : epoch de fencing absent = autorité non ancrée.
+        # Pour une politique activable : rejet (aucun accusé positif,
+        # dataplane fermé). Pour une révocation signée : le motif retourné
+        # ici n'empêche pas le chemin de désactivation de `scan_once`
+        # (statut révoqué + signature + politique active ⇒ deny effectif,
+        # sens sûr), mais l'accusé émis porte epoch=None et la Gateway
+        # refuse toute finalisation administrative (R1-B2/R2-A).
+        if self._require_fencing_epoch and policy.fencing_epoch is None:
+            return "fencing_epoch absent (autorité de publication non ancrée)"
         if policy.status == PolicyStatus.REVOKED:
             return "statut révoqué"
         if policy.status == PolicyStatus.EXPIRED:
@@ -1385,6 +1402,8 @@ def main(argv: list[str] | None = None) -> int:
         cutoff=SsKillCutoff(),
         on_activate=lambda policy: _apply_and_confirm(policy, state_dir),
         receipts_dir=receipts_dir,
+        # R2-B : en production, aucun accusé positif sans epoch ancré.
+        require_fencing_epoch=True,
     )
     watcher.run_forever(interval_seconds=args.interval)
     return 0

@@ -477,6 +477,56 @@ class EgressPolicyCycle:
                 return f"Redis indisponible à la revérification du bail : {exc}"
         return None
 
+    async def _revocation_fencing_rejection(
+        self,
+        receipt: dict[str, Any] | None,
+        lease: LockLease,
+        *,
+        active_policy: EgressPolicy | None,
+    ) -> str | None:
+        """Raison de refus de finalisation de révocation, ou ``None``.
+
+        R2-A (V1-E2-R2) : corrige le défaut où `revoke()` ne revérifiait pas
+        le bail après l'attente de l'accusé de désactivation — un ancien
+        propriétaire pouvait finaliser administrative­ment une révocation
+        après expiration/remplacement de son bail. Ordre fail-closed :
+
+        1. correspondance d'epoch de l'accusé (revoked/rejected : epoch du
+           bail de révocation ; expired : epoch de la politique active
+           désactivée, sinon epoch du bail) — epoch invalide/absent = refus ;
+        2. `assert_current(lease)` **après** l'attente : bail expiré, perdu,
+           remplacé (nouvel epoch) ou Redis indisponible = refus. L'accusé
+           peut être authentique et l'epoch concordant avec l'ancien bail :
+           seul le bail courant fait autorité pour finaliser.
+        """
+        if receipt is None:
+            return "accusé de désactivation absent (timeout borné)"
+        outcome = receipt.get("outcome")
+        epoch = receipt.get("fencing_epoch")
+        if outcome in ("deactivated_revoked", "rejected"):
+            if _fencing_epoch_mismatch(epoch, lease.epoch):
+                return (
+                    f"epoch de l'accusé de désactivation ({epoch!r}) "
+                    f"≠ epoch du bail ({lease.epoch})"
+                )
+        elif outcome == "deactivated_expired":
+            expected = lease.epoch
+            if active_policy is not None and active_policy.fencing_epoch is not None:
+                expected = active_policy.fencing_epoch
+            if _fencing_epoch_mismatch(epoch, expected):
+                return (
+                    f"epoch de l'accusé d'expiration ({epoch!r}) "
+                    f"≠ epoch attendu ({expected})"
+                )
+        if self._lock is not None:
+            try:
+                await self._lock.assert_current(lease)
+            except EgressLockLostError as exc:
+                return f"bail perdu ou remplacé pendant l'attente de l'accusé : {exc}"
+            except EgressLockUnavailable as exc:
+                return f"Redis indisponible à la revérification du bail : {exc}"
+        return None
+
     async def _reject_activation(
         self,
         session: AsyncSession,
@@ -517,6 +567,42 @@ class EgressPolicyCycle:
     # ------------------------------------------------------------------ #
 
     async def _set_info_key(self, lease: LockLease, policy: EgressPolicy) -> None:
+        # R2-C : ne jamais écraser la clé informative d'un propriétaire
+        # successor (epoch supérieur déjà posé) — l'ancien propriétaire ne
+        # peut pas réimposer son contexte au worker du nouveau bail
+        # (fail-closed : au pire l'absence/successeur fait foi).
+        try:
+            existing_raw = await self._redis.get(policy_active_key(str(policy.engagement_id)))
+            if existing_raw is not None:
+                existing_text = (
+                    existing_raw.decode("utf-8", "replace")
+                    if isinstance(existing_raw, bytes)
+                    else str(existing_raw)
+                )
+                try:
+                    existing_epoch = json.loads(existing_text).get("epoch")
+                except Exception:  # noqa: BLE001 — illisible : on ne l'écrase pas
+                    existing_epoch = None
+                    logger.warning(
+                        "clé informative Egress existante illisible, pose ignorée "
+                        "(engagement=%s)",
+                        policy.engagement_id,
+                    )
+                    return
+                if isinstance(existing_epoch, int) and existing_epoch > lease.epoch:
+                    logger.warning(
+                        "clé informative Egress d'un epoch supérieur (%s > %s) "
+                        "préservée, pose ignorée (engagement=%s)",
+                        existing_epoch,
+                        lease.epoch,
+                        policy.engagement_id,
+                    )
+                    return
+        except Exception:  # noqa: BLE001 — lecture best-effort (voir pose ci-dessous)
+            logger.debug(
+                "lecture de la clé informative existante échouée (best-effort)",
+                exc_info=True,
+            )
         payload = {
             "engagement_id": str(policy.engagement_id),
             "policy_version": policy.policy_version,
@@ -540,9 +626,39 @@ class EgressPolicyCycle:
                 exc,
             )
 
-    async def _clear_info_key(self, engagement_id: uuid.UUID) -> None:
+    async def _clear_info_key(
+        self, engagement_id: uuid.UUID, expected_epoch: int | None = None
+    ) -> None:
+        """Suppression CONDITIONNELLE de la clé informative (R2-A/R2-C).
+
+        Sans epoch attendu : suppression historique inconditionnelle.
+        Avec epoch attendu : la clé n'est supprimée que si son payload
+        porte cet epoch — un ancien propriétaire finalisant après perte
+        du bail ne peut pas effacer la clé posée par le successeur.
+        Payload illisible ou d'un autre epoch => clé préservée (le TTL
+        borné purge) : jamais de suppression aveugle d'une autorité.
+        """
+        key = policy_active_key(str(engagement_id))
         try:
-            await self._redis.delete(policy_active_key(str(engagement_id)))
+            if expected_epoch is not None:
+                raw = await self._redis.get(key)
+                if raw is None:
+                    return
+                text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+                try:
+                    payload_epoch = json.loads(text).get("epoch")
+                except Exception:  # noqa: BLE001 — illisible : ne pas supprimer
+                    payload_epoch = None
+                if payload_epoch != expected_epoch:
+                    logger.warning(
+                        "clé informative Egress préservée (epoch=%r ≠ %s, "
+                        "engagement=%s) : suppression refusée",
+                        payload_epoch,
+                        expected_epoch,
+                        engagement_id,
+                    )
+                    return
+            await self._redis.delete(key)
         except Exception:  # noqa: BLE001 — best-effort ; le TTL borné suffit
             logger.warning(
                 "suppression de la clé informative Egress échouée (engagement=%s)",
@@ -736,42 +852,47 @@ class EgressPolicyCycle:
                 policy_id=revocation.policy_id,
             )
 
-        # R1-B2 (V1-E2-R1) : l'accusé de désactivation portant l'identité de
-        # la révocation publiée (deactivated_revoked / rejected) doit être lié
-        # à l'autorité (epoch) qui l'a émise. Un accusé d'un autre epoch n'est
-        # pas la preuve de la désactivation demandée ⇒ refus fermé (A4). Le
-        # cas `deactivated_expired` (expiration naturelle de la politique
-        # active pendant la fenêtre) porte l'epoch de la politique active et
-        # non de la révocation : hors de ce contrôle.
-        outcome = receipt.get("outcome")
-        if outcome in ("deactivated_revoked", "rejected"):
-            deact_epoch = receipt.get("fencing_epoch")
-            if _fencing_epoch_mismatch(deact_epoch, lease.epoch):
-                async with self._sessions() as session:
-                    await append_audit(
-                        session,
-                        action="egress.policy.revocation_failed",
-                        engagement_id=engagement_id,
-                        target=str(revocation.policy_id),
-                        params={
-                            "policy_version": revocation.policy_version,
-                            "reason": (
-                                f"epoch de l'accusé de désactivation "
-                                f"({deact_epoch!r}) ≠ epoch du bail ({lease.epoch})"
-                            ),
-                        },
-                    )
-                    await session.commit()
-                await self._set_run_revocation_state(
-                    engagement_id, "failed_incident", run_id=run_id
+        # R1-B2 + R2-A (V1-E2-R2) : la finalisation administrative exige
+        # (1) l'accusé lié à l'autorité (epoch concordant, cf.
+        # `deactivated_revoked`/`rejected` = epoch du bail de révocation,
+        # `deactivated_expired` = epoch de la politique active expirée) ET
+        # (2) le bail TOUJOURS courant APRÈS l'attente — pas seulement avant
+        # publication. Bail expiré/perdu/remplacé pendant l'attente ou Redis
+        # indisponible ⇒ refus fail-closed : aucune mise à jour PG de
+        # confirmation, aucune suppression de clé informative, verrou
+        # conservé (A4). L'application effective du deny par le watcher
+        # (dataplane) reste vraie mais n'est plus présentée comme une
+        # confirmation administrative par un ancien propriétaire.
+        fencing_rejection = await self._revocation_fencing_rejection(
+            receipt, lease, active_policy=active_policy
+        )
+        if fencing_rejection is not None:
+            async with self._sessions() as session:
+                await append_audit(
+                    session,
+                    action="egress.policy.revocation_failed",
+                    engagement_id=engagement_id,
+                    target=str(revocation.policy_id),
+                    params={
+                        "policy_version": revocation.policy_version,
+                        "outcome": receipt.get("outcome"),
+                        "reason": fencing_rejection,
+                        "receipt_epoch": receipt.get("fencing_epoch"),
+                        "lease_epoch": lease.epoch,
+                    },
                 )
-                return RevocationResult(
-                    False,
-                    "accusé de désactivation d'un autre epoch — verrou conservé (A4)",
-                    policy_version=revocation.policy_version,
-                    policy_id=revocation.policy_id,
-                )
+                await session.commit()
+            await self._set_run_revocation_state(
+                engagement_id, "failed_incident", run_id=run_id
+            )
+            return RevocationResult(
+                False,
+                f"{fencing_rejection} — verrou conservé (A4)",
+                policy_version=revocation.policy_version,
+                policy_id=revocation.policy_id,
+            )
 
+        log_row_id: int | None = None
         async with self._sessions() as session:
             log_row = await session.scalar(
                 select(EgressPolicyLog).where(
@@ -780,6 +901,7 @@ class EgressPolicyCycle:
                 )
             )
             if log_row is not None:
+                log_row_id = log_row.id
                 log_row.revoked_at = _utc_now()
                 log_row.deactivated_at = _utc_now()
             run = None
@@ -801,10 +923,64 @@ class EgressPolicyCycle:
                         "deactivated_policy_version"
                     ),
                     "watcher_instance": receipt.get("watcher_instance"),
+                    "receipt_epoch": receipt.get("fencing_epoch"),
+                    "lease_epoch": lease.epoch,
                 },
             )
             await session.commit()
-        await self._clear_info_key(engagement_id)
+        # R2-A : course résiduelle entre la revérification pré-commit et la
+        # transaction — seconde revérification APRÈS commit. Si le bail a
+        # été perdu entre-temps, compensation explicite (état repassé
+        # `failed_incident`, horodatages de révocation effacés, incident
+        # audité) et refus : la révocation n'est pas confirmée par un
+        # ancien propriétaire, la clé informative n'est pas touchée et
+        # l'activation en mémoire n'est pas purgée. La libération du
+        # verrou par l'appelant reste conditionnelle au token (EgressLock),
+        # donc sans effet sur le bail du successeur.
+        if self._lock is not None:
+            post_commit_rejection: str | None = None
+            try:
+                await self._lock.assert_current(lease)
+            except EgressLockLostError as exc:
+                post_commit_rejection = f"bail perdu avant confirmation finale : {exc}"
+            except EgressLockUnavailable as exc:
+                post_commit_rejection = (
+                    f"Redis indisponible à la confirmation finale : {exc}"
+                )
+            if post_commit_rejection is not None:
+                if log_row_id is not None:
+                    async with self._sessions() as session:
+                        row = await session.get(EgressPolicyLog, log_row_id)
+                        if row is not None:
+                            row.revoked_at = None
+                            row.deactivated_at = None
+                            await session.commit()
+                await self._set_run_revocation_state(
+                    engagement_id, "failed_incident", run_id=run_id
+                )
+                async with self._sessions() as session:
+                    await append_audit(
+                        session,
+                        action="egress.policy.revocation_failed",
+                        engagement_id=engagement_id,
+                        target=str(revocation.policy_id),
+                        params={
+                            "policy_version": revocation.policy_version,
+                            "outcome": receipt.get("outcome"),
+                            "reason": post_commit_rejection,
+                            "receipt_epoch": receipt.get("fencing_epoch"),
+                            "lease_epoch": lease.epoch,
+                            "stage": "post_commit_compensation",
+                        },
+                    )
+                    await session.commit()
+                return RevocationResult(
+                    False,
+                    f"{post_commit_rejection} — verrou conservé (A4)",
+                    policy_version=revocation.policy_version,
+                    policy_id=revocation.policy_id,
+                )
+        await self._clear_info_key(engagement_id, expected_epoch=lease.epoch)
         self._last_activation.pop(str(engagement_id), None)
         return RevocationResult(
             True,

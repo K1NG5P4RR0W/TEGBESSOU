@@ -47,7 +47,10 @@ from app.security.egress_watcher import (
     ScanOutcome,
 )
 from app.security.scope import ScopeRule
-from app.services.egress_policy_cycle import EgressPolicyCycle
+from app.services.egress_policy_cycle import (
+    EgressPolicyCycle,
+    _fencing_epoch_mismatch,
+)
 
 NOW = dt.datetime.now(tz=dt.UTC).replace(microsecond=0)
 ENG = uuid.UUID("aaaaaaaa-1111-4111-8111-111111111111")
@@ -647,3 +650,154 @@ async def test_set_active_no_receipt_when_confirmation_fails(
     assert watcher.scan_once() is ScanOutcome.REJECTED
     assert watcher.active_policy is None
     assert list(receipts.glob("receipt-*-activated.json")) == []
+
+
+# --------------------------------------------------------------------------- #
+# R2-B (V1-E2-R2) — epoch absent/invalide/altéré : jamais d'accusé positif     #
+# --------------------------------------------------------------------------- #
+
+
+def _dirs(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
+    policy_dir = tmp_path / "policy"
+    receipts = tmp_path / "receipts"
+    state = tmp_path / "state"
+    for d in (policy_dir, receipts, state):
+        d.mkdir()
+    return policy_dir, receipts, state
+
+
+async def _publish_plain(
+    policy_dir: pathlib.Path, private_key: Ed25519PrivateKey, policy: EgressPolicy
+) -> None:
+    publisher = EgressPolicyPublisher(policy_dir, public_key=private_key.public_key())
+    await publisher.publish(
+        policy, scope_rules=SCOPE, approved_osint_sources=OSINT_B, now=NOW
+    )
+
+
+async def test_watcher_no_positive_receipt_without_fencing_epoch(
+    tmp_path: pathlib.Path, private_key: Ed25519PrivateKey
+) -> None:
+    """R2-B garantie 1 : politique signée SANS epoch (publiée sans bail) =>
+    rejet, dataplane fermé, aucun accusé `activated` (seul un accusé
+    `rejected` motivé peut exister)."""
+    policy_dir, receipts, state = _dirs(tmp_path)
+    await _publish_plain(policy_dir, private_key, _policy(private_key))  # epoch None
+    watcher = EgressPolicyWatcher(
+        policy_dir, state, public_key=private_key.public_key(), receipts_dir=receipts
+    )
+    assert watcher.scan_once() is ScanOutcome.REJECTED
+    assert watcher.active_policy is None
+    assert list(receipts.glob("receipt-*-activated.json")) == []
+    rejected = [
+        json.loads(p.read_text(encoding="utf-8"))
+        for p in receipts.glob(f"receipt-{ENG}-v*.json")
+    ]
+    assert rejected and all(r["outcome"] == "rejected" for r in rejected)
+    assert not (state / "active.json").exists() or json.loads(
+        (state / "active.json").read_text(encoding="utf-8")
+    )["policy_version"] is None
+
+
+async def test_watcher_tampered_epoch_removed_after_restart_stays_deny(
+    tmp_path: pathlib.Path, private_key: Ed25519PrivateKey
+) -> None:
+    """R2-B altération contrôlée : document publié avec epoch=7, activé ;
+    l'epoch est ensuite RETIRÉ du document sur le volume (tamper) et le
+    watcher redémarre ⇒ aucune réactivation, aucun accusé positif."""
+    policy_dir, receipts, state = _dirs(tmp_path)
+    policy = _policy(private_key).model_copy(update={"fencing_epoch": 7})
+    await _publish_plain(policy_dir, private_key, policy)
+    watcher = EgressPolicyWatcher(
+        policy_dir, state, public_key=private_key.public_key(), receipts_dir=receipts
+    )
+    assert watcher.scan_once() is ScanOutcome.ACTIVATED
+    assert len(list(receipts.glob("receipt-*-activated.json"))) == 1
+    # Tamper : suppression de l'ancre dans le document publié.
+    doc_path = policy_dir / str(ENG) / "v1.yaml"
+    doc = json.loads(doc_path.read_text(encoding="utf-8"))
+    doc["fencing_epoch"] = None
+    doc_path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    restarted = EgressPolicyWatcher(
+        policy_dir, state, public_key=private_key.public_key(), receipts_dir=receipts
+    )
+    assert restarted.scan_once() is ScanOutcome.REJECTED
+    assert restarted.active_policy is None
+    # Aucun NOUVEL accusé positif après altération (mtime inchangé).
+    activated = list(receipts.glob("receipt-*-activated.json"))
+    assert len(activated) == 1
+    assert json.loads(activated[0].read_text(encoding="utf-8"))["fencing_epoch"] == 7
+
+
+async def test_watcher_invalid_epoch_values_rejected_at_parse(
+    tmp_path: pathlib.Path, private_key: Ed25519PrivateKey
+) -> None:
+    """R2-B : epoch invalide dans le document (0, négatif, chaîne, booléen)
+    ⇒ document illisible par le modèle ⇒ rejet sans activation."""
+    for bad in (0, -3, "7", True):
+        sub = tmp_path / f"bad-{bad}"
+        sub.mkdir()
+        policy_dir, receipts, state = _dirs(sub)
+        policy = _policy(private_key)
+        await _publish_plain(policy_dir, private_key, policy)
+        doc_path = policy_dir / str(ENG) / "v1.yaml"
+        doc = json.loads(doc_path.read_text(encoding="utf-8"))
+        doc["fencing_epoch"] = bad
+        doc_path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+        watcher = EgressPolicyWatcher(
+            policy_dir,
+            state,
+            public_key=private_key.public_key(),
+            receipts_dir=receipts,
+        )
+        assert watcher.scan_once() is ScanOutcome.REJECTED, bad
+        assert watcher.active_policy is None
+        assert list(receipts.glob("receipt-*-activated.json")) == []
+
+
+async def test_watcher_revoked_without_epoch_still_denies(
+    tmp_path: pathlib.Path, private_key: Ed25519PrivateKey
+) -> None:
+    """R2-B sémantique : une révocation signée sans epoch désactive quand
+    même le dataplane (deny, sens sûr) mais l'accusé porte epoch=None —
+    la Gateway refusera la finalisation administrative (R1-B2/R2-A)."""
+    policy_dir, receipts, state = _dirs(tmp_path)
+    active = _policy(private_key).model_copy(update={"fencing_epoch": 7})
+    await _publish_plain(policy_dir, private_key, active)
+    watcher = EgressPolicyWatcher(
+        policy_dir, state, public_key=private_key.public_key(), receipts_dir=receipts
+    )
+    assert watcher.scan_once() is ScanOutcome.ACTIVATED
+    revoked = _policy(
+        private_key, version=2, status=PolicyStatus.REVOKED, allowlist_a=[]
+    )  # epoch None
+    await _publish_plain(policy_dir, private_key, revoked)
+    assert watcher.scan_once() is ScanOutcome.DEACTIVATED_REVOKED
+    assert watcher.active_policy is None
+    deact = [
+        json.loads(p.read_text(encoding="utf-8"))
+        for p in receipts.glob(f"receipt-{ENG}-v2-deactivated_revoked.json")
+    ]
+    assert len(deact) == 1
+    assert deact[0]["fencing_epoch"] is None
+    # Côté Gateway : cet accusé ne finalise rien (epoch absent = refus).
+    reason = _fencing_epoch_mismatch(deact[0]["fencing_epoch"], 7)
+    assert reason is True
+
+
+async def test_watcher_require_epoch_can_be_relaxed_only_explicitly(
+    tmp_path: pathlib.Path, private_key: Ed25519PrivateKey
+) -> None:
+    """R2-B : le relâchement n'existe que par opt-in explicite du harnais
+    (défaut production = exigence) — jamais implicite."""
+    policy_dir, receipts, state = _dirs(tmp_path)
+    await _publish_plain(policy_dir, private_key, _policy(private_key))
+    legacy = EgressPolicyWatcher(
+        policy_dir,
+        state,
+        public_key=private_key.public_key(),
+        receipts_dir=receipts,
+        require_fencing_epoch=False,
+    )
+    assert legacy.scan_once() is ScanOutcome.ACTIVATED
+    assert len(list(receipts.glob("receipt-*-activated.json"))) == 1
