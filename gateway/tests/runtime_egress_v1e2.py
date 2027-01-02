@@ -348,6 +348,18 @@ def main() -> int:
             and activated.get("status") == "active",
             f"version={activated.get('policy_version')}",
         )
+    # R1-B2 (V1-E2-R1) : l'accusé watcher est ancré à l'epoch du bail qui a
+    # publié la politique (epoch publié par le driver dans la ligne d'activation).
+    _m_epoch = re.search(r"epoch=(\d+)", activation_line or "")
+    lease_epoch = int(_m_epoch.group(1)) if _m_epoch else None
+    record(
+        "S1k accusé ancré à l'epoch du bail (R1-B2)",
+        activated is not None
+        and lease_epoch is not None
+        and activated.get("fencing_epoch") == lease_epoch,
+        f"accusé_epoch={activated.get('fencing_epoch') if activated else '-'} "
+        f"bail_epoch={lease_epoch}",
+    )
     record(
         "S1d service réel depuis le Worker (DNS+HTTP+HTTPS target.test)",
         wait_serving("target.test"),
@@ -424,6 +436,17 @@ def main() -> int:
     record(
         "S4 ancien bail (token périmé) : publication refusée (fencing)",
         "RESULTAT:OK stale-republish refusée" in out.stdout,
+        out.stdout.strip().splitlines()[-1] if out.stdout else out.stderr[-200:],
+    )
+
+    # ------------------------------------------------------------------ #
+    # S4b — R1-B2 : finalisation refusée si l'accusé n'est pas ancré au  #
+    #       fencing courant (epoch autre/invalide), acceptée sinon.      #
+    # ------------------------------------------------------------------ #
+    out = driver("epoch-negative", ENG_A, timeout=120)
+    record(
+        "S4b epoch négatif : accusé d'une autre autorité / epoch invalide refusés",
+        "RESULTAT:OK epoch-negative" in out.stdout,
         out.stdout.strip().splitlines()[-1] if out.stdout else out.stderr[-200:],
     )
 

@@ -242,11 +242,14 @@ async def cmd_cycle_hold(engagement_id: uuid.UUID, hold_seconds: int) -> None:
             return
         try:
             activation = await cycle.activate(engagement_id, handle.lease)
+            # R1-B2 (V1-E2-R1) : l'epoch du bail est publié pour que l'hôte
+            # recroupe l'epoch porté par l'accusé watcher avec le bail courant.
             print(
                 f"RESULTAT:OK cycle-activate engagement={engagement_id} "
                 f"version={activation.policy.policy_version} "
                 f"hash={activation.policy.content_hash[:12]} "
-                f"policy_id={activation.policy.policy_id}",
+                f"policy_id={activation.policy.policy_id} "
+                f"epoch={handle.lease.epoch}",
                 flush=True,
             )
             # Maintien : l'hôte vérifie accuse + service + clé informative
@@ -482,6 +485,57 @@ async def cmd_stale_republish(engagement_id: uuid.UUID) -> None:
         await engine.dispose()
 
 
+async def cmd_epoch_negative(engagement_id: uuid.UUID) -> None:
+    """R1-B2 (V1-E2-R1) — refus fail-closed d'une finalisation non ancrée au
+    fencing courant.
+
+    Exerce la VRAIE logique de la Gateway (`_activation_fencing_rejection`,
+    chemin de finalisation d'activation) sur un bail réel : un accusé dont
+    l'epoch ne correspond pas au bail (autre autorité / epoch erroné / epoch
+    invalide) doit être refusé. Un accusé de l'epoch courant avec bail vivant
+    doit, lui, être accepté (contrôle positif de non-régression).
+    """
+    maker, engine = _maker()
+    redis = ARedis.from_url(settings.redis_url)
+    try:
+        lock = EgressLock(redis)
+        cycle = build_egress_policy_cycle(sessionmaker=maker, redis=redis, lock=lock)
+        if cycle is None:
+            print("RESULTAT:REFUSE epoch-negative cycle non câblé (fail-closed)")
+            return
+        handle = await lock.acquire(engagement_id, lease_ms=10_000)
+        if handle is None:
+            print("RESULTAT:REFUSE epoch-negative verrou indisponible")
+            return
+        try:
+            lease = handle.lease
+            # (1) accusé d'une AUTRE autorité (epoch différent) : refus.
+            other = await cycle._activation_fencing_rejection(
+                {"fencing_epoch": lease.epoch + 1000, "outcome": "activated"}, lease
+            )
+            # (2) accusé epoch invalide/absent : refus.
+            invalid = await cycle._activation_fencing_rejection(
+                {"fencing_epoch": None, "outcome": "activated"}, lease
+            )
+            # (3) accusé de l'epoch courant, bail vivant : accepté (None).
+            current = await cycle._activation_fencing_rejection(
+                {"fencing_epoch": lease.epoch, "outcome": "activated"}, lease
+            )
+            ok = other is not None and invalid is not None and current is None
+            print(
+                f"RESULTAT:{'OK' if ok else 'REFUSE'} epoch-negative "
+                f"autre_epoch_refusé={other is not None} "
+                f"epoch_invalide_refusé={invalid is not None} "
+                f"epoch_courant_accepté={current is None} "
+                f"epoch_bail={lease.epoch}"
+            )
+        finally:
+            await lock.release(handle)
+    finally:
+        await redis.aclose()
+        await engine.dispose()
+
+
 async def main() -> None:
     mode = sys.argv[1]
     if mode == "setup":
@@ -494,6 +548,8 @@ async def main() -> None:
         await cmd_policy_probe_negative()
     elif mode == "stale-republish":
         await cmd_stale_republish(uuid.UUID(sys.argv[2]))
+    elif mode == "epoch-negative":
+        await cmd_epoch_negative(uuid.UUID(sys.argv[2]))
     else:
         print(f"RESULTAT:REFUSE mode inconnu {mode}")
 
