@@ -64,6 +64,7 @@ from app.security.scope import ScopeRule
 from app.services.egress_policy_cycle import (
     EgressCycleError,
     EgressPolicyCycle,
+    _RunSnapshot,
 )
 from app.worker import run_tool
 
@@ -1379,3 +1380,488 @@ async def test_revocation_fencing_rejection_helper(cycle_env: _CycleEnv) -> None
         )
         is not None
     )
+
+
+# --------------------------------------------------------------------------- #
+# I — R3 : finalisation concurrente, compensation conditionnelle (A/B réel)  #
+# --------------------------------------------------------------------------- #
+
+
+async def _make_run(env: _CycleEnv, lease: Any, state: str = "pending") -> uuid.UUID:
+    """Run réel stampé epoch/token du bail A (comme `create_run`/`runs.py`)."""
+    async with env.maker() as session:
+        run = PhaseExecution(
+            engagement_id=env.engagement.id,
+            phase="recon",
+            status="running",
+            revocation_state=state,
+            egress_epoch=lease.epoch,
+            egress_token=lease.token,
+        )
+        session.add(run)
+        await session.commit()
+        assert run.id is not None
+        return run.id
+
+
+async def _activate_with_run(
+    env: _CycleEnv, run_id: uuid.UUID
+) -> tuple[Any, Any]:
+    handle = await env.lock.acquire_with_watchdog(env.engagement.id, lease_ms=30_000)
+    assert handle is not None
+    task = asyncio.create_task(
+        env.cycle.activate(env.engagement.id, handle.lease, run_id=run_id)
+    )
+    await _drive_watcher(env.watcher, 5.0)
+    activation = await asyncio.wait_for(task, timeout=8.0)
+    return handle, activation
+
+
+async def _audit_rows(env: _CycleEnv, action: str) -> list[Any]:
+    from sqlalchemy import select
+
+    async with env.maker() as session:
+        rows = (
+            await session.scalars(
+                select(AuditLog).where(
+                    AuditLog.action == action,
+                    AuditLog.engagement_id == env.engagement.id,
+                )
+            )
+        ).all()
+    return list(rows)
+
+
+async def _successor_activate(env: _CycleEnv, run_id: uuid.UUID) -> tuple[Any, Any]:
+    """B (nouvel epoch) prend le bail et ACTIVE légitimement (cycle réel)."""
+    await env.redis.delete(LOCK_KEY)  # expiration du bail de A
+    b_handle = await env.lock.acquire(env.engagement.id, lease_ms=30_000)
+    assert b_handle is not None
+    task = asyncio.create_task(
+        env.cycle.activate(env.engagement.id, b_handle.lease, run_id=run_id)
+    )
+    await _drive_watcher(env.watcher, 5.0)
+    activation = await asyncio.wait_for(task, timeout=8.0)
+    return b_handle, activation
+
+
+async def _run_row(env: _CycleEnv, run_id: uuid.UUID) -> Any:
+    async with env.maker() as session:
+        return await session.get(PhaseExecution, run_id)
+
+
+async def test_r3_post_commit_takeover_successor_state_preserved(
+    cycle_env: _CycleEnv,
+) -> None:
+    """Scénario critique A/B (R3) : A committe provisoirement, perd son bail,
+    B (epoch N+1) active légitimement et modifie l'état courant du run
+    (`pending` stampé B + clé informative epoch B + journal B), puis A tente
+    sa confirmation post-commit ⇒ rejetée, compensation limitée aux seules
+    écritures de A (sa ligne journal), état de B intégralement intact."""
+    env = cycle_env
+    handle_a = await env.lock.acquire_with_watchdog(env.engagement.id, lease_ms=30_000)
+    assert handle_a is not None
+    run_id = await _make_run(env, handle_a.lease)
+    activate_task = asyncio.create_task(
+        env.cycle.activate(env.engagement.id, handle_a.lease, run_id=run_id)
+    )
+    await _drive_watcher(env.watcher, 5.0)
+    activation_a = await asyncio.wait_for(activate_task, timeout=8.0)
+    if handle_a._task is not None:  # watchdog de A : annulé proprement ci-dessous
+        handle_a._task.cancel()
+
+    real_lock = env.lock
+    state: dict[str, Any] = {"calls": 0, "triggered": False}
+
+    class GateLock:
+        async def assert_current(self, lease: Any) -> None:
+            state["calls"] += 1
+            if state["calls"] >= 5 and not state["triggered"]:
+                state["triggered"] = True
+                # A a déjà committé provisoirement (5e appel = post-commit).
+                # B prend le relais LÉGITIMEMENT avant que A ne confirme.
+                b_handle, b_activation = await _successor_activate(env, run_id)
+                state["b_handle"] = b_handle
+                state["b_activation"] = b_activation
+                raise EgressLockLostError("bail de A remplacé (test R3)")
+            await real_lock.assert_current(lease)
+
+    env.cycle._lock = GateLock()  # type: ignore[attr-defined]
+    revoke_task = asyncio.create_task(
+        env.cycle.revoke(
+            env.engagement.id, handle_a.lease, run_id=run_id,
+            active_policy=activation_a.policy,
+        )
+    )
+    await _drive_watcher(env.watcher, 5.0)
+    result = await asyncio.wait_for(revoke_task, timeout=10.0)
+    env.cycle._lock = real_lock  # type: ignore[attr-defined]
+
+    assert state["triggered"] is True
+    b_handle = state["b_handle"]
+    b_activation = state["b_activation"]
+    assert b_handle.lease.epoch != handle_a.lease.epoch
+    assert result.confirmed is False
+    assert "bail perdu avant confirmation finale" in result.reason
+
+    async with env.maker() as session:
+        # A : compensation limitée à SA ligne (horodatages retirés).
+        log_a = await session.scalar(
+            _select_log(env.engagement.id, result.policy_version)
+        )
+        assert log_a is not None
+        assert log_a.revoked_at is None and log_a.deactivated_at is None
+        # B : ligne journal intacte et activée.
+        log_b = await session.scalar(
+            _select_log(env.engagement.id, b_activation.policy.policy_version)
+        )
+        assert log_b is not None and log_b.activated_at is not None
+
+    # Run de B intact : pending stampé epoch/token de B (activate définitive).
+    run = await _run_row(env, run_id)
+    assert run is not None
+    assert run.revocation_state == "pending"
+    assert run.egress_epoch == b_handle.lease.epoch
+    assert run.egress_token == b_handle.lease.token
+
+    # Clé informative de B préservée (A n'a rien supprimé).
+    raw = await env.redis.get(policy_active_key(str(env.engagement.id)))
+    assert raw is not None
+    info = json.loads(raw.decode())
+    assert info["epoch"] == b_handle.lease.epoch
+    assert info["policy_version"] == b_activation.policy.policy_version
+
+    # Audit : provisoire A présent, AUCUN `revoked` définitif pour A,
+    # compensation honnête (journal seul, run du successeur préservé).
+    provisional = await _audit_rows(env, "egress.policy.revocation_provisional")
+    assert any(str(r.params_json.get("operation_id")) == str(result.policy_id)
+               for r in provisional)
+    revoked = await _audit_rows(env, "egress.policy.revoked")
+    assert not any(str(r.target) == str(result.policy_id) for r in revoked)
+    failures = [
+        r for r in await _audit_rows(env, "egress.policy.revocation_failed")
+        if (r.params_json or {}).get("stage") == "post_commit_compensation"
+    ]
+    assert failures
+    params = failures[-1].params_json or {}
+    assert params["log_compensated"] is True
+    assert params["run_compensated"] is False
+    assert params["compensation_result"] == "log_only_successor_run_preserved"
+    assert params["operation_id"] == str(result.policy_id)
+
+    await env.lock.release(b_handle)
+
+
+async def test_r3_definitive_cas_refused_after_successor_stamp(
+    cycle_env: _CycleEnv,
+) -> None:
+    """Course à la confirmation DÉFINITIVE : la revérification post-commit
+    de A passe, mais B (activate + revoke définitifs réels : il écrit
+    `revoked_at`/`deactivated_at` sur SA ligne et `confirmed` stampé B sur
+    le run) s'intercale avant la transaction définitive de A ⇒ CAS de A
+    refusé, compensation journal-seul, aucun audit `revoked` pour A, état
+    de B (run + ligne + epochs) intégralement intact."""
+    env = cycle_env
+    handle_a, activation_a = await _activate_env(env)
+    run_id = await _make_run(env, handle_a.lease)
+    # Re-stampé par l'activation de A ci-dessus via snapshot None→run : on
+    # réaligne le run sur le bail courant de A pour un snapshot déterministe.
+    async with env.maker() as session:
+        run = await session.get(PhaseExecution, run_id)
+        assert run is not None
+        run.egress_epoch = handle_a.lease.epoch
+        run.egress_token = handle_a.lease.token
+        run.revocation_state = "pending"
+        await session.commit()
+
+    real_lock = env.lock
+    state: dict[str, Any] = {"calls": 0, "triggered": False}
+
+    class GateLock:
+        async def assert_current(self, lease: Any) -> None:
+            state["calls"] += 1
+            if state["calls"] >= 5 and not state["triggered"]:
+                state["triggered"] = True
+                # Revérification de A : elle PASSE à cet instant…
+                await real_lock.assert_current(lease)
+                # …puis B prend le bail et réalise les deux opérations
+                # légitimes complètes AVANT la confirmation définitive de A.
+                b_handle, b_activation = await _successor_activate(env, run_id)
+                revoke_b = asyncio.create_task(
+                    env.cycle.revoke(
+                        env.engagement.id, b_handle.lease, run_id=run_id,
+                        active_policy=b_activation.policy,
+                    )
+                )
+                await _drive_watcher(env.watcher, 5.0)
+                result_b = await asyncio.wait_for(revoke_b, timeout=10.0)
+                assert result_b.confirmed is True
+                state["b_handle"] = b_handle
+                state["b_activation"] = b_activation
+                state["b_revoke"] = result_b
+                return
+            await real_lock.assert_current(lease)
+
+    env.cycle._lock = GateLock()  # type: ignore[attr-defined]
+    revoke_task = asyncio.create_task(
+        env.cycle.revoke(
+            env.engagement.id, handle_a.lease, run_id=run_id,
+            active_policy=activation_a.policy,
+        )
+    )
+    await _drive_watcher(env.watcher, 5.0)
+    result = await asyncio.wait_for(revoke_task, timeout=12.0)
+    env.cycle._lock = real_lock  # type: ignore[attr-defined]
+
+    assert state["triggered"] is True
+    b_handle, result_b = state["b_handle"], state["b_revoke"]
+    assert result.confirmed is False
+    assert "successeur" in result.reason
+
+    async with env.maker() as session:
+        log_a = await session.scalar(
+            _select_log(env.engagement.id, result.policy_version)
+        )
+        assert log_a is not None
+        assert log_a.revoked_at is None and log_a.deactivated_at is None
+        # B a bien écrit revoked_at/deactivated_at sur SA ligne : intacts.
+        log_b = await session.scalar(
+            _select_log(env.engagement.id, result_b.policy_version)
+        )
+        assert log_b is not None
+        assert log_b.revoked_at is not None and log_b.deactivated_at is not None
+
+    run = await _run_row(env, run_id)
+    assert run is not None
+    assert run.revocation_state == "confirmed"  # celui de B, pas failed_incident
+    assert run.egress_epoch == b_handle.lease.epoch
+    assert run.egress_token == b_handle.lease.token
+
+    revoked = await _audit_rows(env, "egress.policy.revoked")
+    assert not any(str(r.target) == str(result.policy_id) for r in revoked)
+    assert any(str(r.target) == str(result_b.policy_id) for r in revoked)
+    await env.lock.release(b_handle)
+
+
+async def test_r3_provisional_does_not_open_release_gate(
+    cycle_env: _CycleEnv,
+) -> None:
+    """Entre le commit provisoire et la confirmation définitive, le run
+    n'est JAMAIS `confirmed` (gate A4/M9 fermé), l'audit définitif
+    `revoked` n'existe pas encore, et les deux horodatages provisoires sont
+    l'instant unique de l'opération."""
+    env = cycle_env
+    handle = await env.lock.acquire_with_watchdog(env.engagement.id, lease_ms=30_000)
+    assert handle is not None
+    run_id = await _make_run(env, handle.lease)
+    activate_task = asyncio.create_task(
+        env.cycle.activate(env.engagement.id, handle.lease, run_id=run_id)
+    )
+    await _drive_watcher(env.watcher, 5.0)
+    activation = await asyncio.wait_for(activate_task, timeout=8.0)
+
+    real_lock = env.lock
+    captured: dict[str, Any] = {"calls": 0}
+
+    class CaptureLock:
+        async def assert_current(self, lease: Any) -> None:
+            captured["calls"] += 1
+            if captured["calls"] == 5:
+                # Instant post-commit provisoire / pré-confirmation.
+                run = await _run_row(env, run_id)
+                captured["state"] = run.revocation_state if run else None
+                captured["epoch"] = run.egress_epoch if run else None
+                captured["revoked_audits"] = len(
+                    await _audit_rows(env, "egress.policy.revoked")
+                )
+            await real_lock.assert_current(lease)
+
+    env.cycle._lock = CaptureLock()  # type: ignore[attr-defined]
+    revoke_task = asyncio.create_task(
+        env.cycle.revoke(
+            env.engagement.id, handle.lease, run_id=run_id,
+            active_policy=activation.policy,
+        )
+    )
+    await _drive_watcher(env.watcher, 5.0)
+    result = await asyncio.wait_for(revoke_task, timeout=10.0)
+    env.cycle._lock = real_lock  # type: ignore[attr-defined]
+
+    assert result.confirmed is True
+    assert captured["state"] == "pending"  # jamais confirmé au provisoire
+    assert captured["epoch"] == handle.lease.epoch  # stampé A par le provisoire
+    assert captured["revoked_audits"] == 0
+    async with env.maker() as session:
+        log = await session.scalar(
+            _select_log(env.engagement.id, result.policy_version)
+        )
+        assert log is not None
+        assert log.revoked_at is not None
+        assert log.revoked_at == log.deactivated_at  # instant unique R3
+    run = await _run_row(env, run_id)
+    assert run is not None and run.revocation_state == "confirmed"
+    revoked = await _audit_rows(env, "egress.policy.revoked")
+    assert any(
+        (r.params_json or {}).get("stage") == "definitive" for r in revoked
+    )
+    await env.lock.release(handle)
+
+
+async def test_r3_compensation_idempotent_and_superseded(
+    cycle_env: _CycleEnv,
+) -> None:
+    """Compensation rejeuée : second appel sans effet ; tentative sur une
+    ligne réécrite par un successeur (horodatage différent) : aucun NULL
+    aveugle, l'horodatage du successeur survit intégralement."""
+    env = cycle_env
+    handle, _activation = await _activate_env(env)
+    run_id = await _make_run(env, handle.lease)
+
+    real_lock = env.lock
+    state: dict[str, Any] = {"calls": 0}
+
+    class FailPostLock:
+        async def assert_current(self, lease: Any) -> None:
+            state["calls"] += 1
+            if state["calls"] >= 5:
+                raise EgressLockLostError("perdu (test R3)")
+            await real_lock.assert_current(lease)
+
+    env.cycle._lock = FailPostLock()  # type: ignore[attr-defined]
+    revoke_task = asyncio.create_task(
+        env.cycle.revoke(env.engagement.id, handle.lease, run_id=run_id)
+    )
+    await _drive_watcher(env.watcher, 5.0)
+    result = await asyncio.wait_for(revoke_task, timeout=10.0)
+    env.cycle._lock = real_lock  # type: ignore[attr-defined]
+    assert result.confirmed is False
+
+    async with env.maker() as session:
+        log = await session.scalar(
+            _select_log(env.engagement.id, result.policy_version)
+        )
+        assert log is not None
+        log_row_id = log.id
+        provisional_at = (await _audit_rows(env, "egress.policy.revocation_provisional"))[
+            -1
+        ].params_json["provisional_at"]
+        provisional_dt = dt.datetime.fromisoformat(provisional_at)
+    stub = type("Stub", (), {
+        "policy_version": result.policy_version,
+        "policy_id": result.policy_id,
+    })()
+    snapshot = _RunSnapshot(
+        run_id=run_id, state="pending",
+        epoch=handle.lease.epoch, token=handle.lease.token,
+    )
+    # Rejeu : déjà compensé ⇒ aucun effet, résultat honnête.
+    again = await env.cycle._compensate_revocation_provisional(  # type: ignore[attr-defined]
+        engagement_id=env.engagement.id, revocation=stub, log_row_id=log_row_id,
+        provisional_at=provisional_dt, snapshot=snapshot, lease=handle.lease,
+        reason="rejeu test R3", outcome="deactivated_revoked",
+    )
+    assert again["result"] == "already_compensated"
+    assert again["log_compensated"] is False
+
+    # Successeur réécrit la ligne avec SON horodatage : la compensation de
+    # l'ancien propriétaire ne doit jamais l'effacer.
+    successor_at = dt.datetime.now(tz=dt.UTC)
+    async with env.maker() as session:
+        row = await session.get(EgressPolicyLog, log_row_id)
+        assert row is not None
+        row.revoked_at = successor_at
+        row.deactivated_at = successor_at
+        await session.commit()
+    superseded = await env.cycle._compensate_revocation_provisional(  # type: ignore[attr-defined]
+        engagement_id=env.engagement.id, revocation=stub, log_row_id=log_row_id,
+        provisional_at=provisional_dt, snapshot=snapshot, lease=handle.lease,
+        reason="rejeu test R3", outcome="deactivated_revoked",
+    )
+    assert superseded["result"] == "superseded_by_successor"
+    async with env.maker() as session:
+        row = await session.get(EgressPolicyLog, log_row_id)
+        assert row is not None
+        assert row.revoked_at == successor_at
+        assert row.deactivated_at == successor_at
+    await env.lock.release(handle)
+
+
+async def test_r3_crash_after_provisional_no_invented_confirmation(
+    cycle_env: _CycleEnv,
+) -> None:
+    """Crash après le commit provisoire (avant confirmation) : l'état
+    durable reste provisoire et honnête (horodatages présents, run non
+    confirmé, aucun audit définitif) ; une reprise ultérieure ne confirme
+    jamais à la place du bail perdu — la compensation conditionnelle
+    explicite est la seule sortie de l'opération morte."""
+    env = cycle_env
+    handle, _activation = await _activate_env(env)
+    run_id = await _make_run(env, handle.lease)
+
+    real_lock = env.lock
+    state: dict[str, Any] = {"calls": 0}
+
+    class CrashLock:
+        async def assert_current(self, lease: Any) -> None:
+            state["calls"] += 1
+            if state["calls"] >= 5:
+                raise RuntimeError("crash simulé post-provisoire (test R3)")
+            await real_lock.assert_current(lease)
+
+    env.cycle._lock = CrashLock()  # type: ignore[attr-defined]
+    revoke_task = asyncio.create_task(
+        env.cycle.revoke(env.engagement.id, handle.lease, run_id=run_id)
+    )
+    await _drive_watcher(env.watcher, 5.0)
+    with pytest.raises(RuntimeError, match="crash simulé"):
+        await asyncio.wait_for(revoke_task, timeout=10.0)
+    env.cycle._lock = real_lock  # type: ignore[attr-defined]
+
+    # État durable après crash : provisoire visible, rien d'inventé.
+    provisional_rows = await _audit_rows(env, "egress.policy.revocation_provisional")
+    assert provisional_rows
+    params = provisional_rows[-1].params_json or {}
+    async with env.maker() as session:
+        log = await session.scalar(
+            _select_log(env.engagement.id, params["policy_version"])
+        )
+        assert log is not None
+        assert log.revoked_at is not None and log.deactivated_at is not None
+        assert log.revoked_at == log.deactivated_at
+        log_row_id = log.id
+    run = await _run_row(env, run_id)
+    assert run is not None and run.revocation_state == "pending"
+    assert not await _audit_rows(env, "egress.policy.revoked")
+
+    # Reprise (nouvelle instance, même stores) : compensation explicite de
+    # l'opération morte, jamais de confirmation inventée.
+    env2_cycle = EgressPolicyCycle(
+        sessionmaker=env.maker, redis=env.redis,
+        policy_dir=env.policy_dir, receipts_dir=env.receipts,
+        private_key=env.private_key, approved_osint_sources=list(OSINT_B),
+        ttl_seconds=3600, activation_timeout_seconds=5.0, lock=env.lock,
+    )
+    stub = type("Stub", (), {
+        "policy_version": params["policy_version"],
+        "policy_id": uuid.UUID(params["operation_id"]),
+    })()
+    snapshot = _RunSnapshot(
+        run_id=run_id, state="pending",
+        epoch=handle.lease.epoch, token=handle.lease.token,
+    )
+    outcome = await env2_cycle._compensate_revocation_provisional(  # type: ignore[attr-defined]
+        engagement_id=env.engagement.id, revocation=stub, log_row_id=log_row_id,
+        provisional_at=dt.datetime.fromisoformat(params["provisional_at"]),
+        snapshot=snapshot, lease=handle.lease,
+        reason="reprise après crash (test R3)", outcome="deactivated_revoked",
+    )
+    assert outcome["result"] == "applied"
+    assert outcome["log_compensated"] is True and outcome["run_compensated"] is True
+    async with env.maker() as session:
+        log = await session.get(EgressPolicyLog, log_row_id)
+        assert log is not None
+        assert log.revoked_at is None and log.deactivated_at is None
+    run = await _run_row(env, run_id)
+    assert run is not None and run.revocation_state == "failed_incident"
+    assert not await _audit_rows(env, "egress.policy.revoked")
+    await env.lock.release(handle)

@@ -463,6 +463,19 @@ def main() -> int:
     )
 
     # ------------------------------------------------------------------ #
+    # S4f — R3 : takeover APRÈS commit provisoire de A. B (epoch N+1)    #
+    # réalise activate+revoke définitifs réels (sa ligne journal et le  #
+    # run lui appartiennent), puis A tente sa confirmation post-commit  #
+    # ⇒ refusée, compensation limitée à la ligne de A, état de B intact.#
+    # ------------------------------------------------------------------ #
+    out = driver("revoke-postcommit-takeover", ENG_A, timeout=300)
+    record(
+        "S4f R3 takeover post-commit : compensation conditionnelle, état successeur intact",
+        "RESULTAT:OK revoke-postcommit-takeover" in out.stdout,
+        out.stdout.strip().splitlines()[-1] if out.stdout else out.stderr[-200:],
+    )
+
+    # ------------------------------------------------------------------ #
     # S4d — R2-B : epoch retiré du document publié ⇒ watcher réel       #
     # rejette (aucun accusé positif) ; epoch restauré ⇒ activation      #
     # avec accusé portant exactement l'epoch du bail.                   #

@@ -36,7 +36,8 @@ from typing import Any, NoReturn, cast
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from redis.asyncio import Redis
-from sqlalchemy import select
+from sqlalchemy import select, update
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import settings
@@ -81,6 +82,30 @@ _REVOCATION_BACKOFF_MAX_SECONDS = 2.0
 #: Poll des fichiers d'accusé (§9.3 : 0,5 s).
 _RECEIPT_POLL_SECONDS = 0.5
 
+#: Scripts Lua de la clé informative (R3) : lecture + écriture/suppression
+#: conditionnelles à l'epoch en UNE exécution atomique côté Redis — la
+#: séquence GET-puis-DEL/SET du cycle laissait une fenêtre où un successeur
+#: pouvait poser sa clé entre le contrôle et l'action de l'ancien
+#: propriétaire. Même patron que `EgressLock` (token-conditionnel).
+_CLEAR_INFO_KEY_LUA = """
+local v = redis.call('GET', KEYS[1])
+if not v then return 0 end
+local ok, p = pcall(cjson.decode, v)
+if not ok then return 0 end
+if p.epoch == tonumber(ARGV[1]) then return redis.call('DEL', KEYS[1]) end
+return 0
+"""
+
+_SET_INFO_KEY_LUA = """
+local v = redis.call('GET', KEYS[1])
+if v then
+  local ok, p = pcall(cjson.decode, v)
+  if not ok then return 0 end
+  if type(p.epoch) == 'number' and p.epoch > tonumber(ARGV[3]) then return 0 end
+end
+return redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+"""
+
 
 class EgressCycleError(Exception):
     """Échec du cycle Egress de production (refus fail-closed)."""
@@ -119,8 +144,35 @@ class RevocationResult:
     policy_id: uuid.UUID | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _RunSnapshot:
+    """Instantané CAS d'un run pour ses écritures de révocation (R3).
+
+    `revocation_state` + `egress_epoch`/`egress_token` lus AVANT l'opération :
+    toute écriture de finalisation/compensation conditionne son `UPDATE` sur
+    ce triplet exact (`IS NULL` inclus). Si un successeur a réécrit l'un des
+    trois champs entre-temps, le CAS affecte 0 ligne — l'ancien propriétaire
+    ne touche jamais l'état du successeur (fail-closed, jamais d'écriture
+    aveugle). Le stamp `egress_epoch`/`egress_token` estampillé par le commit
+    provisoire lie le run à l'opération (epoch/token du bail) sans nouveau
+    schéma ni second verrou : ce sont les champs d'autorité déjà persistés à
+    la création du run (`runs.py`, `create_run`).
+    """
+
+    run_id: uuid.UUID | None
+    state: str | None = None
+    epoch: int | None = None
+    token: str | None = None
+
+
 def _utc_now() -> dt.datetime:
     return dt.datetime.now(tz=dt.UTC)
+
+
+def _dml_rowcount(result: Any) -> int:
+    """Rowcount d'un UPDATE via `session.execute` (CursorResult runtime) —
+    même motif typé que `execution.phase_state`."""
+    return int(cast("CursorResult[Any]", result).rowcount or 0)
 
 
 def _fencing_epoch_mismatch(receipt_epoch: object, lease_epoch: int) -> bool:
@@ -306,23 +358,100 @@ class EgressPolicyCycle:
             ),
         )
 
-    async def _set_run_revocation_state(
-        self, engagement_id: uuid.UUID, state: str, *, run_id: uuid.UUID | None = None
-    ) -> None:
-        """Persiste l'état de révocation (gate de libération A4/M9).
+    async def _run_snapshot(
+        self,
+        session: AsyncSession,
+        engagement_id: uuid.UUID,
+        run_id: uuid.UUID | None = None,
+    ) -> _RunSnapshot:
+        """Capture (run_id, revocation_state, egress_epoch, egress_token).
 
         `run_id` fourni (revoke-retry) : la ligne visée fait foi. Sinon :
-        le run actif de l'engagement, s'il existe.
+        le run cible de révocation de l'engagement, s'il existe. À capturer
+        AVANT toute attente/publication : c'est l'identité d'état contre
+        laquelle les écritures conditionnelles (CAS) de l'opération seront
+        gardées (R3, invariants 1-4).
         """
+        run = None
+        if run_id is not None:
+            run = await session.get(PhaseExecution, run_id)
+        if run is None:
+            run = await self._revoke_target_run(session, engagement_id)
+        if run is None:
+            return _RunSnapshot(run_id=None)
+        return _RunSnapshot(
+            run_id=run.id,
+            state=run.revocation_state,
+            epoch=run.egress_epoch,
+            token=run.egress_token,
+        )
+
+    @staticmethod
+    def _eq(column: Any, value: Any) -> Any:
+        """Condition SQL `colonne = valeur` ou `colonne IS NULL` (CAS exact)."""
+        return column.is_(None) if value is None else column == value
+
+    async def _cas_run_revocation_state(
+        self,
+        session: AsyncSession,
+        *,
+        run_id: uuid.UUID,
+        expected_state: str | None,
+        expected_epoch: int | None,
+        expected_token: str | None,
+        new_state: str,
+        stamp_epoch: int | None,
+        stamp_token: str | None,
+    ) -> int:
+        """`UPDATE` conditionnel du run (CAS R3) : 1 si l'état appartient
+        toujours à l'opération, 0 si un successeur l'a réécrit entre-temps.
+        Ne commit jamais (l'appelant décide de la transaction)."""
+        result = await session.execute(
+            update(PhaseExecution)
+            .where(
+                PhaseExecution.id == run_id,
+                self._eq(PhaseExecution.revocation_state, expected_state),
+                self._eq(PhaseExecution.egress_epoch, expected_epoch),
+                self._eq(PhaseExecution.egress_token, expected_token),
+            )
+            .values(
+                revocation_state=new_state,
+                egress_epoch=stamp_epoch,
+                egress_token=stamp_token,
+            )
+        )
+        return _dml_rowcount(result)
+
+    async def _transition_run_revocation(
+        self,
+        snapshot: _RunSnapshot,
+        new_state: str,
+        *,
+        lease: LockLease | None = None,
+    ) -> bool:
+        """Transition CAS du run vers `new_state` (session dédiée).
+
+        Conditionnée au triplet capturé dans `snapshot` ; si `lease` est
+        fourni, le run est (re)stampé à son epoch/token (liaison d'autorité).
+        Retourne False — sans toucher la ligne — si le run a disparu ou si
+        son état ne correspond plus au snapshot (successeur entre-temps) :
+        jamais d'écriture aveugle sur l'état d'autrui (R3).
+        """
+        if snapshot.run_id is None:
+            return False
         async with self._sessions() as session:
-            run = None
-            if run_id is not None:
-                run = await session.get(PhaseExecution, run_id)
-            if run is None:
-                run = await self._revoke_target_run(session, engagement_id)
-            if run is not None:
-                run.revocation_state = state
-                await session.commit()
+            applied = await self._cas_run_revocation_state(
+                session,
+                run_id=snapshot.run_id,
+                expected_state=snapshot.state,
+                expected_epoch=snapshot.epoch,
+                expected_token=snapshot.token,
+                new_state=new_state,
+                stamp_epoch=lease.epoch if lease is not None else snapshot.epoch,
+                stamp_token=lease.token if lease is not None else snapshot.token,
+            )
+            await session.commit()
+            return applied == 1
 
     # ------------------------------------------------------------------ #
     # Accusés (§9.2/§9.3)                                                 #
@@ -537,11 +666,27 @@ class EgressPolicyCycle:
         *,
         receipt_epoch: object,
         reason: str,
+        snapshot: _RunSnapshot,
     ) -> NoReturn:
         """Échec fermé d'activation : état de révocation `pending`, audit,
         puis `EgressCycleError`. Ne retourne JAMAIS (NoReturn) : l'appelant
-        peut ensuite traiter `receipt` comme nécessairement présent."""
-        await self._set_run_revocation_state(engagement_id, "pending", run_id=run_id)
+        peut ensuite traiter `receipt` comme nécessairement présent.
+
+        La transition du run est un CAS sur le snapshot capturé avant
+        publication (R3) : si un successeur a réécrit le run entre-temps,
+        son état n'est jamais écrasé par l'ancien propriétaire.
+        """
+        if snapshot.run_id is not None:
+            await self._cas_run_revocation_state(
+                session,
+                run_id=snapshot.run_id,
+                expected_state=snapshot.state,
+                expected_epoch=snapshot.epoch,
+                expected_token=snapshot.token,
+                new_state="pending",
+                stamp_epoch=lease.epoch,
+                stamp_token=lease.token,
+            )
         await append_audit(
             session,
             action="egress.policy.activation_unconfirmed",
@@ -612,11 +757,24 @@ class EgressPolicyCycle:
         ttl_seconds = int((policy.expires_at - _utc_now()).total_seconds())
         ttl_seconds = max(ttl_seconds + POLICY_INFO_KEY_MARGIN_SECONDS, 1)
         try:
-            await self._redis.set(
-                policy_active_key(str(policy.engagement_id)),
-                json.dumps(payload),
-                ex=ttl_seconds,
-            )
+            try:
+                # R3 : pose atomique conditionnée à l'epoch (Lua) — un
+                # successeur qui pose sa clé entre la lecture ci-dessus et
+                # la pose n'est jamais écrasé.
+                await self._redis.eval(  # type: ignore[misc]
+                    _SET_INFO_KEY_LUA,
+                    1,
+                    policy_active_key(str(policy.engagement_id)),
+                    json.dumps(payload),
+                    str(ttl_seconds * 1000),
+                    str(lease.epoch),
+                )
+            except Exception:  # noqa: BLE001 — repli contrôlé (voir garde ci-dessus)
+                await self._redis.set(
+                    policy_active_key(str(policy.engagement_id)),
+                    json.dumps(payload),
+                    ex=ttl_seconds,
+                )
         except Exception as exc:  # noqa: BLE001 — Redis indisponible : l'activation
             # reste prouvée par l'accusé volume ; la clé est un complément
             # informatif — son absence refusera côté worker (fail-closed).
@@ -641,6 +799,21 @@ class EgressPolicyCycle:
         key = policy_active_key(str(engagement_id))
         try:
             if expected_epoch is not None:
+                try:
+                    # R3 : suppression atomique conditionnelle à l'epoch
+                    # (Lua) — aucun GET/DEL non atomique où le successeur
+                    # pourrait poser sa clé entre contrôle et suppression.
+                    await self._redis.eval(  # type: ignore[misc]
+                        _CLEAR_INFO_KEY_LUA, 1, key, str(expected_epoch)
+                    )
+                    return
+                except Exception:  # noqa: BLE001 — repli contrôlé ci-dessous
+                    logger.debug(
+                        "eval de suppression conditionnelle indisponible "
+                        "(engagement=%s), repli GET+DEL contrôlé",
+                        engagement_id,
+                        exc_info=True,
+                    )
                 raw = await self._redis.get(key)
                 if raw is None:
                     return
@@ -683,6 +856,11 @@ class EgressPolicyCycle:
             if run_id is None:
                 run = await self._active_run(session, engagement_id)
                 run_id = run.id if run is not None else None
+            # R3 : snapshot CAS du run AVANT publication — identité d'état
+            # contre laquelle toutes les écritures de l'opération seront
+            # conditionnées (jamais d'écriture aveugle post-takeover).
+            snapshot = await self._run_snapshot(session, engagement_id, run_id)
+            run_id = snapshot.run_id
             try:
                 policy, published_at, log_row = await self._generate_and_publish(
                     session, engagement_id, lease, revoke=False, run_id=run_id
@@ -708,6 +886,7 @@ class EgressPolicyCycle:
                     run_id,
                     receipt_epoch=None,
                     reason=f"accusé absent sous {self._activation_timeout}s",
+                    snapshot=snapshot,
                 )
             fencing_rejection = await self._activation_fencing_rejection(
                 receipt, lease
@@ -721,13 +900,42 @@ class EgressPolicyCycle:
                     run_id,
                     receipt_epoch=receipt.get("fencing_epoch"),
                     reason=fencing_rejection,
+                    snapshot=snapshot,
                 )
 
-            log_row.activated_at = _utc_now()
-            log_row.ack_content_hash = receipt.get("content_hash")
+            # R3 — commit PROVISOIRE horodaté (identité d'opération) : CAS
+            # sur la ligne journal (activated_at encore NULL, identité
+            # engagement/version/politique). Aucun audit définitif ici ;
+            # le run n'est pas touché (le gate A4/M9 reste fermé).
+            activated_at = _utc_now()
+            provisional = await session.execute(
+                update(EgressPolicyLog)
+                .where(
+                    EgressPolicyLog.id == log_row.id,
+                    EgressPolicyLog.engagement_id == engagement_id,
+                    EgressPolicyLog.policy_version == policy.policy_version,
+                    EgressPolicyLog.policy_id == policy.policy_id,
+                    EgressPolicyLog.activated_at.is_(None),
+                )
+                .values(
+                    activated_at=activated_at,
+                    ack_content_hash=receipt.get("content_hash"),
+                )
+            )
+            if _dml_rowcount(provisional) != 1:
+                await self._reject_activation(
+                    session,
+                    engagement_id,
+                    policy,
+                    lease,
+                    run_id,
+                    receipt_epoch=receipt.get("fencing_epoch"),
+                    reason="ligne journal déjà finalisée (CAS provisoire refusé)",
+                    snapshot=snapshot,
+                )
             await append_audit(
                 session,
-                action="egress.policy.activated",
+                action="egress.policy.activation_provisional",
                 engagement_id=engagement_id,
                 target=str(policy.policy_id),
                 params={
@@ -736,17 +944,258 @@ class EgressPolicyCycle:
                     "ack_content_hash": receipt.get("content_hash"),
                     "watcher_instance": receipt.get("watcher_instance"),
                     "horizon": receipt.get("horizon"),
+                    "lease_epoch": lease.epoch,
+                    "provisional_at": activated_at.isoformat(),
+                    "stage": "provisional",
                 },
             )
             await session.commit()
+
+        # R3 — revérification du bail APRÈS le commit provisoire. Perte ou
+        # indisponibilité ⇒ compensation CONDITIONNELLE (CAS sur
+        # l'horodatage exact écrit ci-dessus) : seules nos écritures sont
+        # retirées, l'état d'un successeur n'est jamais effacé.
+        post_commit_rejection: str | None = None
+        if self._lock is not None:
+            try:
+                await self._lock.assert_current(lease)
+            except EgressLockLostError as exc:
+                post_commit_rejection = f"bail perdu avant confirmation finale : {exc}"
+            except EgressLockUnavailable as exc:
+                post_commit_rejection = (
+                    f"Redis indisponible à la confirmation finale : {exc}"
+                )
+        if post_commit_rejection is not None:
+            compensated = await self._compensate_activation_provisional(
+                log_row_id=log_row.id,
+                engagement_id=engagement_id,
+                policy=policy,
+                activated_at=activated_at,
+                reason=post_commit_rejection,
+            )
+            comp_note = (
+                "appliquée aux seules écritures de l'opération"
+                if compensated
+                else "sans effet (état successeur préservé)"
+            )
+            raise EgressCycleError(
+                f"activation de la politique Egress non confirmée "
+                f"({post_commit_rejection}) — compensation {comp_note}"
+                f" — échec fermé"
+            )
+
+        # R3 — confirmation DÉFINITIVE : audit `activated` + transition CAS
+        # du run (`pending` stampée epoch/token du bail) dans une même
+        # transaction. Si le successeur a stampé le run entre-temps, le CAS
+        # affecte 0 ligne ⇒ même compensation conditionnelle, jamais
+        # d'écrasement.
+        async with self._sessions() as session:
+            run_applied = True
+            if snapshot.run_id is not None:
+                applied = await self._cas_run_revocation_state(
+                    session,
+                    run_id=snapshot.run_id,
+                    expected_state=snapshot.state,
+                    expected_epoch=snapshot.epoch,
+                    expected_token=snapshot.token,
+                    new_state="pending",
+                    stamp_epoch=lease.epoch,
+                    stamp_token=lease.token,
+                )
+                run_applied = applied == 1
+            if not run_applied:
+                await session.rollback()
+            else:
+                await append_audit(
+                    session,
+                    action="egress.policy.activated",
+                    engagement_id=engagement_id,
+                    target=str(policy.policy_id),
+                    params={
+                        "policy_version": policy.policy_version,
+                        "content_hash": policy.content_hash,
+                        "ack_content_hash": receipt.get("content_hash"),
+                        "watcher_instance": receipt.get("watcher_instance"),
+                        "horizon": receipt.get("horizon"),
+                        "lease_epoch": lease.epoch,
+                        "provisional_at": activated_at.isoformat(),
+                        "stage": "definitive",
+                    },
+                )
+                await session.commit()
+        if not run_applied:
+            await self._compensate_activation_provisional(
+                log_row_id=log_row.id,
+                engagement_id=engagement_id,
+                policy=policy,
+                activated_at=activated_at,
+                reason="run réécrit par un successeur avant confirmation définitive (CAS refusé)",
+            )
+            raise EgressCycleError(
+                "activation de la politique Egress non confirmée "
+                "(run réécrit par un successeur avant confirmation définitive) "
+                "— échec fermé"
+            )
 
         await self._set_info_key(lease, policy)
         activation = PolicyActivation(
             engagement_id=engagement_id, policy=policy, published_at=published_at
         )
         self._last_activation[str(engagement_id)] = activation
-        await self._set_run_revocation_state(engagement_id, "pending", run_id=run_id)
         return activation
+
+    async def _compensate_activation_provisional(
+        self,
+        *,
+        log_row_id: int,
+        engagement_id: uuid.UUID,
+        policy: EgressPolicy,
+        activated_at: dt.datetime,
+        reason: str,
+    ) -> bool:
+        """Compensation CONDITIONNELLE du commit provisoire d'activation (R3).
+
+        Ne retire `activated_at`/`ack_content_hash` que si la ligne porte
+        encore EXACTEMENT l'horodatage et l'identité écrits par cette
+        opération (CAS). Idempotente : un second appel (déjà compensé ou
+        ligne réécrite par un successeur) affecte 0 ligne et ne touche rien.
+        L'incident est audité avec le résultat réel de la compensation.
+        """
+        async with self._sessions() as session:
+            result = await session.execute(
+                update(EgressPolicyLog)
+                .where(
+                    EgressPolicyLog.id == log_row_id,
+                    EgressPolicyLog.engagement_id == engagement_id,
+                    EgressPolicyLog.policy_version == policy.policy_version,
+                    EgressPolicyLog.policy_id == policy.policy_id,
+                    EgressPolicyLog.activated_at == activated_at,
+                )
+                .values(activated_at=None, ack_content_hash=None)
+            )
+            applied = _dml_rowcount(result) == 1
+            await append_audit(
+                session,
+                action="egress.policy.activation_unconfirmed",
+                engagement_id=engagement_id,
+                target=str(policy.policy_id),
+                params={
+                    "policy_version": policy.policy_version,
+                    "reason": reason,
+                    "stage": "post_commit_compensation",
+                    "provisional_at": activated_at.isoformat(),
+                    "compensation_applied": applied,
+                },
+            )
+            await session.commit()
+            return applied
+
+    async def _compensate_revocation_provisional(
+        self,
+        *,
+        engagement_id: uuid.UUID,
+        revocation: EgressPolicy,
+        log_row_id: int,
+        provisional_at: dt.datetime,
+        snapshot: _RunSnapshot,
+        lease: LockLease,
+        reason: str,
+        outcome: object,
+        receipt_epoch: object = None,
+    ) -> dict[str, Any]:
+        """Compensation CONDITIONNELLE du commit provisoire de révocation (R3).
+
+        Une seule transaction, deux CAS atomiques ordonnés ligne journal
+        puis run :
+
+        1. ligne journal : `revoked_at`/`deactivated_at` effacés UNIQUEMENT
+           si la ligne porte encore exactement l'horodatage provisoire de
+           CETTE opération et son identité (engagement/version/politique).
+           Jamais de `NULL` aveugle : une ligne réécrite (confirmée ou
+           re-provisoisée) par un successeur n'est jamais touchée.
+        2. run : transition vers `failed_incident` UNIQUEMENT si (a) le CAS
+           journal a appliqué (l'état incriminé est bien le nôtre) ET
+           (b) le triplet (revocation_state, egress_epoch, egress_token)
+           est encore celui stampé par le commit provisoire de cette
+           opération. Si le successeur a stampé/réécrit le run, son état
+           reste intact.
+
+        Idempotente : rejeu (déjà compensé) ou état successeur ⇒ CAS à 0
+        ligne, aucun effet, résultat audité tel quel (`already_compensated`
+        / `superseded_by_successor` / `applied` / `log_only`) — jamais un
+        succès inventé, jamais un échec masqué par un simple logging.
+        """
+        async with self._sessions() as session:
+            log_result = await session.execute(
+                update(EgressPolicyLog)
+                .where(
+                    EgressPolicyLog.id == log_row_id,
+                    EgressPolicyLog.engagement_id == engagement_id,
+                    EgressPolicyLog.policy_version == revocation.policy_version,
+                    EgressPolicyLog.policy_id == revocation.policy_id,
+                    EgressPolicyLog.revoked_at == provisional_at,
+                    EgressPolicyLog.deactivated_at == provisional_at,
+                )
+                .values(revoked_at=None, deactivated_at=None)
+            )
+            log_applied = _dml_rowcount(log_result) == 1
+            run_applied = False
+            if log_applied and snapshot.run_id is not None:
+                run_applied = (
+                    await self._cas_run_revocation_state(
+                        session,
+                        run_id=snapshot.run_id,
+                        # État laissé par le commit provisoire (snapshot, ou
+                        # 'pending' s'il était NULL — voir revoke()).
+                        expected_state=snapshot.state or "pending",
+                        expected_epoch=lease.epoch,
+                        expected_token=lease.token,
+                        new_state="failed_incident",
+                        stamp_epoch=lease.epoch,
+                        stamp_token=lease.token,
+                    )
+                    == 1
+                )
+            if not log_applied:
+                current = await session.scalar(
+                    select(EgressPolicyLog.revoked_at).where(
+                        EgressPolicyLog.id == log_row_id
+                    )
+                )
+                # Ligne absente ou NULL (déjà compensée par un rejeu) vs
+                # horodatage d'un successeur (jamais le nôtre).
+                result_kind = (
+                    "already_compensated" if current is None else "superseded_by_successor"
+                )
+            elif snapshot.run_id is None or run_applied:
+                result_kind = "applied"
+            else:
+                result_kind = "log_only_successor_run_preserved"
+            await append_audit(
+                session,
+                action="egress.policy.revocation_failed",
+                engagement_id=engagement_id,
+                target=str(revocation.policy_id),
+                params={
+                    "policy_version": revocation.policy_version,
+                    "outcome": outcome,
+                    "reason": reason,
+                    "receipt_epoch": receipt_epoch,
+                    "lease_epoch": lease.epoch,
+                    "stage": "post_commit_compensation",
+                    "operation_id": str(revocation.policy_id),
+                    "provisional_at": provisional_at.isoformat(),
+                    "compensation_result": result_kind,
+                    "log_compensated": log_applied,
+                    "run_compensated": run_applied,
+                },
+            )
+            await session.commit()
+            return {
+                "result": result_kind,
+                "log_compensated": log_applied,
+                "run_compensated": run_applied,
+            }
 
     async def revoke(
         self,
@@ -769,14 +1218,15 @@ class EgressPolicyCycle:
         # `not_needed` posé à la création par la Run API) => rien à révoquer,
         # libération légitime immédiate. Un état inconnu/absent procède
         # normalement (révocation défensive, accusé exigé).
+        # R3 : snapshot CAS du run cible AVANT publication/attente — toutes
+        # les écritures de cette opération (échecs, provisoire, définitive,
+        # compensation) seront conditionnées à ce triplet exact.
         async with self._sessions() as session:
-            run_probe = None
-            if run_id is not None:
-                run_probe = await session.get(PhaseExecution, run_id)
-            if run_probe is None:
-                run_probe = await self._revoke_target_run(session, engagement_id)
-            if run_probe is not None and run_probe.revocation_state == "not_needed":
-                return RevocationResult(True, "aucune_politique_publiee")
+            snapshot = await self._run_snapshot(session, engagement_id, run_id)
+        if snapshot.run_id is not None:
+            run_id = snapshot.run_id
+        if snapshot.state == "not_needed":
+            return RevocationResult(True, "aucune_politique_publiee")
         last_error = "révocation non publiée"
         revocation: EgressPolicy | None = None
         published_at: dt.datetime | None = None
@@ -820,8 +1270,8 @@ class EgressPolicyCycle:
                     params={"attempts": _REVOCATION_MAX_ATTEMPTS, "error": last_error[:512]},
                 )
                 await session.commit()
-            await self._set_run_revocation_state(
-                engagement_id, "failed_incident", run_id=run_id
+            await self._transition_run_revocation(
+                snapshot, "failed_incident", lease=lease
             )
             return RevocationResult(False, last_error)
 
@@ -841,8 +1291,8 @@ class EgressPolicyCycle:
                     },
                 )
                 await session.commit()
-            await self._set_run_revocation_state(
-                engagement_id, "failed_incident", run_id=run_id
+            await self._transition_run_revocation(
+                snapshot, "failed_incident", lease=lease
             )
             return RevocationResult(
                 False,
@@ -882,8 +1332,8 @@ class EgressPolicyCycle:
                     },
                 )
                 await session.commit()
-            await self._set_run_revocation_state(
-                engagement_id, "failed_incident", run_id=run_id
+            await self._transition_run_revocation(
+                snapshot, "failed_incident", lease=lease
             )
             return RevocationResult(
                 False,
@@ -892,51 +1342,121 @@ class EgressPolicyCycle:
                 policy_id=revocation.policy_id,
             )
 
+        # R3 — commit PROVISOIRE (identité d'opération = horodatage unique) :
+        # - ligne journal : CAS `revoked_at/deactivated_at IS NULL` (avec
+        #   engagement/version/politique) → les deux = `provisional_at` ;
+        # - run : CAS sur le snapshot d'entrée → état inchangé, stampé
+        #   epoch/token du bail (le gate A4/M9 ne s'ouvre PAS : l'état reste
+        #   celui d'avant, typiquement `pending`) ;
+        # - audit PROVISOIRE seulement : aucun `egress.policy.revoked`
+        #   définitif n'est émis avant la confirmation finale.
+        # Refus de l'un des CAS ⇒ rollback complet du provisoire, incident
+        # audité, état du successeur (s'il a stampé le run) intouché.
+        provisional_at = _utc_now()
         log_row_id: int | None = None
+        provisional_rejection: str | None = None
         async with self._sessions() as session:
             log_row = await session.scalar(
                 select(EgressPolicyLog).where(
                     EgressPolicyLog.engagement_id == engagement_id,
                     EgressPolicyLog.policy_version == revocation.policy_version,
+                    EgressPolicyLog.policy_id == revocation.policy_id,
                 )
             )
-            if log_row is not None:
+            if log_row is None:
+                provisional_rejection = "ligne journal de révocation absente"
+            else:
                 log_row_id = log_row.id
-                log_row.revoked_at = _utc_now()
-                log_row.deactivated_at = _utc_now()
-            run = None
-            if run_id is not None:
-                run = await session.get(PhaseExecution, run_id)
-            if run is None:
-                run = await self._revoke_target_run(session, engagement_id)
-            if run is not None:
-                run.revocation_state = "confirmed"
-            await append_audit(
-                session,
-                action="egress.policy.revoked",
-                engagement_id=engagement_id,
-                target=str(revocation.policy_id),
-                params={
-                    "policy_version": revocation.policy_version,
-                    "outcome": receipt.get("outcome"),
-                    "deactivated_policy_version": receipt.get(
-                        "deactivated_policy_version"
-                    ),
-                    "watcher_instance": receipt.get("watcher_instance"),
-                    "receipt_epoch": receipt.get("fencing_epoch"),
-                    "lease_epoch": lease.epoch,
-                },
+                log_cas = await session.execute(
+                    update(EgressPolicyLog)
+                    .where(
+                        EgressPolicyLog.id == log_row.id,
+                        EgressPolicyLog.engagement_id == engagement_id,
+                        EgressPolicyLog.policy_version == revocation.policy_version,
+                        EgressPolicyLog.policy_id == revocation.policy_id,
+                        EgressPolicyLog.revoked_at.is_(None),
+                        EgressPolicyLog.deactivated_at.is_(None),
+                    )
+                    .values(revoked_at=provisional_at, deactivated_at=provisional_at)
+                )
+                if _dml_rowcount(log_cas) != 1:
+                    provisional_rejection = (
+                        "ligne journal déjà finalisée (CAS provisoire refusé)"
+                    )
+                elif snapshot.run_id is not None:
+                    run_cas = await self._cas_run_revocation_state(
+                        session,
+                        run_id=snapshot.run_id,
+                        expected_state=snapshot.state,
+                        expected_epoch=snapshot.epoch,
+                        expected_token=snapshot.token,
+                        new_state=snapshot.state or "pending",
+                        stamp_epoch=lease.epoch,
+                        stamp_token=lease.token,
+                    )
+                    # `new_state` ci-dessus vaut l'état snapshot (ou 'pending'
+                    # s'il était NULL) : le CAS compare l'état AVANT update.
+                    if run_cas != 1:
+                        provisional_rejection = (
+                            "run réécrit par un successeur avant le commit "
+                            "provisoire (CAS refusé)"
+                        )
+            if provisional_rejection is not None:
+                await session.rollback()
+            else:
+                await append_audit(
+                    session,
+                    action="egress.policy.revocation_provisional",
+                    engagement_id=engagement_id,
+                    target=str(revocation.policy_id),
+                    params={
+                        "policy_version": revocation.policy_version,
+                        "outcome": receipt.get("outcome"),
+                        "deactivated_policy_version": receipt.get(
+                            "deactivated_policy_version"
+                        ),
+                        "watcher_instance": receipt.get("watcher_instance"),
+                        "receipt_epoch": receipt.get("fencing_epoch"),
+                        "lease_epoch": lease.epoch,
+                        "operation_id": str(revocation.policy_id),
+                        "provisional_at": provisional_at.isoformat(),
+                        "stage": "provisional",
+                    },
+                )
+                await session.commit()
+        if provisional_rejection is not None:
+            async with self._sessions() as session:
+                await append_audit(
+                    session,
+                    action="egress.policy.revocation_failed",
+                    engagement_id=engagement_id,
+                    target=str(revocation.policy_id),
+                    params={
+                        "policy_version": revocation.policy_version,
+                        "outcome": receipt.get("outcome"),
+                        "reason": provisional_rejection,
+                        "receipt_epoch": receipt.get("fencing_epoch"),
+                        "lease_epoch": lease.epoch,
+                        "stage": "provisional_refused",
+                    },
+                )
+                await session.commit()
+            await self._transition_run_revocation(
+                snapshot, "failed_incident", lease=lease
             )
-            await session.commit()
-        # R2-A : course résiduelle entre la revérification pré-commit et la
-        # transaction — seconde revérification APRÈS commit. Si le bail a
-        # été perdu entre-temps, compensation explicite (état repassé
-        # `failed_incident`, horodatages de révocation effacés, incident
-        # audité) et refus : la révocation n'est pas confirmée par un
-        # ancien propriétaire, la clé informative n'est pas touchée et
-        # l'activation en mémoire n'est pas purgée. La libération du
-        # verrou par l'appelant reste conditionnelle au token (EgressLock),
-        # donc sans effet sur le bail du successeur.
+            return RevocationResult(
+                False,
+                f"{provisional_rejection} — verrou conservé (A4)",
+                policy_version=revocation.policy_version,
+                policy_id=revocation.policy_id,
+            )
+
+        # R3 — revérification du bail APRÈS le commit provisoire. Perte ou
+        # indisponibilité ⇒ compensation CONDITIONNELLE (voir helper) :
+        # seules les écritures de cette opération sont retirées ; l'état
+        # légitime d'un successeur (lignes modifiées entre-temps) est
+        # préservé. Aucune confirmation définitive, aucune suppression de
+        # clé, aucune purge d'activation en mémoire.
         if self._lock is not None:
             post_commit_rejection: str | None = None
             try:
@@ -948,38 +1468,106 @@ class EgressPolicyCycle:
                     f"Redis indisponible à la confirmation finale : {exc}"
                 )
             if post_commit_rejection is not None:
-                if log_row_id is not None:
-                    async with self._sessions() as session:
-                        row = await session.get(EgressPolicyLog, log_row_id)
-                        if row is not None:
-                            row.revoked_at = None
-                            row.deactivated_at = None
-                            await session.commit()
-                await self._set_run_revocation_state(
-                    engagement_id, "failed_incident", run_id=run_id
-                )
-                async with self._sessions() as session:
-                    await append_audit(
-                        session,
-                        action="egress.policy.revocation_failed",
-                        engagement_id=engagement_id,
-                        target=str(revocation.policy_id),
-                        params={
-                            "policy_version": revocation.policy_version,
-                            "outcome": receipt.get("outcome"),
-                            "reason": post_commit_rejection,
-                            "receipt_epoch": receipt.get("fencing_epoch"),
-                            "lease_epoch": lease.epoch,
-                            "stage": "post_commit_compensation",
-                        },
+                if log_row_id is None:  # provisoire appliqué ci-dessus : invariant
+                    return RevocationResult(
+                        False,
+                        "ligne provisoire introuvable — verrou conservé (A4)",
+                        policy_version=revocation.policy_version,
+                        policy_id=revocation.policy_id,
                     )
-                    await session.commit()
+                compensation = await self._compensate_revocation_provisional(
+                    engagement_id=engagement_id,
+                    revocation=revocation,
+                    log_row_id=log_row_id,
+                    provisional_at=provisional_at,
+                    snapshot=snapshot,
+                    lease=lease,
+                    reason=post_commit_rejection,
+                    outcome=receipt.get("outcome"),
+                    receipt_epoch=receipt.get("fencing_epoch"),
+                )
                 return RevocationResult(
                     False,
-                    f"{post_commit_rejection} — verrou conservé (A4)",
+                    f"{post_commit_rejection} — compensation "
+                    f"{compensation['result']} — verrou conservé (A4)",
                     policy_version=revocation.policy_version,
                     policy_id=revocation.policy_id,
                 )
+
+        # R3 — confirmation DÉFINITIVE : CAS du run (triplet provisoire →
+        # `confirmed`, stampé du bail) + audit définitif `revoked` dans la
+        # même transaction. Si un successeur a stampé le run entre la
+        # revérification et cette transaction, le CAS affecte 0 ligne :
+        # rollback, compensation conditionnelle (journal seul si le run
+        # appartient au successeur), refus — jamais d'audit définitif ni
+        # d'écrasement.
+        async with self._sessions() as session:
+            run_applied = True
+            if snapshot.run_id is not None:
+                provisional_state = snapshot.state or "pending"
+                applied = await self._cas_run_revocation_state(
+                    session,
+                    run_id=snapshot.run_id,
+                    expected_state=provisional_state,
+                    expected_epoch=lease.epoch,
+                    expected_token=lease.token,
+                    new_state="confirmed",
+                    stamp_epoch=lease.epoch,
+                    stamp_token=lease.token,
+                )
+                run_applied = applied == 1
+            if not run_applied:
+                await session.rollback()
+            else:
+                await append_audit(
+                    session,
+                    action="egress.policy.revoked",
+                    engagement_id=engagement_id,
+                    target=str(revocation.policy_id),
+                    params={
+                        "policy_version": revocation.policy_version,
+                        "outcome": receipt.get("outcome"),
+                        "deactivated_policy_version": receipt.get(
+                            "deactivated_policy_version"
+                        ),
+                        "watcher_instance": receipt.get("watcher_instance"),
+                        "receipt_epoch": receipt.get("fencing_epoch"),
+                        "lease_epoch": lease.epoch,
+                        "operation_id": str(revocation.policy_id),
+                        "provisional_at": provisional_at.isoformat(),
+                        "stage": "definitive",
+                    },
+                )
+                await session.commit()
+        if not run_applied:
+            if log_row_id is None:  # provisoire appliqué ci-dessus : invariant
+                return RevocationResult(
+                    False,
+                    "ligne provisoire introuvable — verrou conservé (A4)",
+                    policy_version=revocation.policy_version,
+                    policy_id=revocation.policy_id,
+                )
+            compensation = await self._compensate_revocation_provisional(
+                engagement_id=engagement_id,
+                revocation=revocation,
+                log_row_id=log_row_id,
+                provisional_at=provisional_at,
+                snapshot=snapshot,
+                lease=lease,
+                reason=(
+                    "run réécrit par un successeur avant confirmation "
+                    "définitive (CAS refusé)"
+                ),
+                outcome=receipt.get("outcome"),
+                receipt_epoch=receipt.get("fencing_epoch"),
+            )
+            return RevocationResult(
+                False,
+                "run réécrit par un successeur avant confirmation définitive — "
+                f"compensation {compensation['result']} — verrou conservé (A4)",
+                policy_version=revocation.policy_version,
+                policy_id=revocation.policy_id,
+            )
         await self._clear_info_key(engagement_id, expected_epoch=lease.epoch)
         self._last_activation.pop(str(engagement_id), None)
         return RevocationResult(

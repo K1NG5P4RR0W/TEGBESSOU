@@ -36,14 +36,16 @@ from app.core.config import settings
 from app.core.db import make_engine, make_sessionmaker
 from app.execution.agent_registry import AgentRegistryService
 from app.models.tables import (
+    AuditLog,
     EgressPolicyLog,
     Engagement,
     EngagementModule,
     ModuleRegistry,
+    PhaseExecution,
     ScopeEntry,
     User,
 )
-from app.security.egress_lock import LOCK_KEY, EgressLock
+from app.security.egress_lock import LOCK_KEY, EgressLock, EgressLockLostError
 from app.security.egress_policy_activation import policy_active_key
 from app.security.egress_policy_generator import (
     EgressPolicyGenerationError,
@@ -697,6 +699,166 @@ async def cmd_epoch_tamper(engagement_id: uuid.UUID) -> None:
         await engine.dispose()
 
 
+async def cmd_revoke_postcommit_takeover(engagement_id: uuid.UUID) -> None:
+    """R3 — scénario critique A/B post-commit (runtime Docker réel).
+
+    A détient le bail (epoch N), active, puis révoque : le watcher réel
+    applique le deny et émet l'accusé, A COMMITTE provisoirement, puis —
+    exactement à la revérification post-commit — A perd son bail. B prend
+    le contrôle (epoch N+1) et réalise les opérations légitimes complètes
+    (activate + revoke définitifs : il écrit `revoked_at`/`deactivated_at`
+    sur SA ligne et `confirmed` stampé B sur le run). A reprend alors et
+    tente sa confirmation : elle doit être refusée, la compensation de A
+    limitée à SA ligne journal, et l'état de B intégralement intact.
+    PG, Redis, watcher, publisher et dataplane réels du compose.
+    """
+    maker, engine = _maker()
+    redis = ARedis.from_url(settings.redis_url)
+    successor = None
+    try:
+        lock = EgressLock(redis)
+        cycle = build_egress_policy_cycle(sessionmaker=maker, redis=redis, lock=lock)
+        if cycle is None:
+            print("RESULTAT:REFUSE revoke-postcommit-takeover cycle non câblé (fail-closed)")
+            return
+        handle_a = await lock.acquire_with_watchdog(engagement_id, lease_ms=30_000)
+        if handle_a is None:
+            print("RESULTAT:REFUSE revoke-postcommit-takeover verrou indisponible")
+            return
+        # Run réel stampé A (comme create_run).
+        async with maker() as session:
+            run = PhaseExecution(
+                engagement_id=engagement_id,
+                phase="recon",
+                status="running",
+                revocation_state="pending",
+                egress_epoch=handle_a.lease.epoch,
+                egress_token=handle_a.lease.token,
+            )
+            session.add(run)
+            await session.commit()
+            run_id = run.id
+        activation_a = await cycle.activate(engagement_id, handle_a.lease, run_id=run_id)
+
+        real_lock = lock
+        gate: dict = {"calls": 0, "triggered": False}
+
+        class GateLock:
+            async def assert_current(self, lease) -> None:
+                gate["calls"] += 1
+                if gate["calls"] >= 5 and not gate["triggered"]:
+                    gate["triggered"] = True
+                    # État provisoire de A, lu en base à cet instant précis.
+                    async with maker() as session:
+                        run_now = await session.get(PhaseExecution, run_id)
+                        gate["prov_state"] = run_now.revocation_state if run_now else None
+                        gate["prov_epoch"] = run_now.egress_epoch if run_now else None
+                    # B : expiration de A, acquisition et cycle complet réel.
+                    await redis.delete(LOCK_KEY)
+                    gate["b_handle"] = await real_lock.acquire(
+                        engagement_id, lease_ms=30_000
+                    )
+                    b_activation = await cycle.activate(
+                        engagement_id, gate["b_handle"].lease, run_id=run_id
+                    )
+                    gate["b_activation"] = b_activation
+                    info_raw = await redis.get(policy_active_key(str(engagement_id)))
+                    if info_raw is not None:
+                        text = info_raw.decode() if isinstance(info_raw, bytes) else str(info_raw)
+                        gate["info_epoch_after_b_activate"] = json.loads(text).get("epoch")
+                    gate["b_revoke"] = await cycle.revoke(
+                        engagement_id, gate["b_handle"].lease, run_id=run_id,
+                        active_policy=b_activation.policy,
+                    )
+                    raise EgressLockLostError("bail de A remplacé (scénario R3 runtime)")
+                await real_lock.assert_current(lease)
+
+        cycle._lock = GateLock()
+        result = await cycle.revoke(
+            engagement_id, handle_a.lease, run_id=run_id,
+            active_policy=activation_a.policy,
+        )
+        cycle._lock = real_lock
+        successor = gate.get("b_handle")
+        b_revoke = gate.get("b_revoke")
+        async with maker() as session:
+            log_a = await session.scalar(
+                select(EgressPolicyLog).where(
+                    EgressPolicyLog.engagement_id == engagement_id,
+                    EgressPolicyLog.policy_version == result.policy_version,
+                )
+            )
+            log_b = None
+            if b_revoke is not None:
+                log_b = await session.scalar(
+                    select(EgressPolicyLog).where(
+                        EgressPolicyLog.engagement_id == engagement_id,
+                        EgressPolicyLog.policy_version == b_revoke.policy_version,
+                    )
+                )
+            run_final = await session.get(PhaseExecution, run_id)
+            definitive_a = await session.scalar(
+                select(AuditLog).where(
+                    AuditLog.action == "egress.policy.revoked",
+                    AuditLog.target == str(result.policy_id),
+                )
+            )
+            comp_failed = (
+                await session.scalars(
+                    select(AuditLog).where(
+                        AuditLog.action == "egress.policy.revocation_failed",
+                        AuditLog.engagement_id == engagement_id,
+                    )
+                )
+            ).all()
+        comp_params = [
+            (r.params_json or {})
+            for r in comp_failed
+            if (r.params_json or {}).get("stage") == "post_commit_compensation"
+            and (r.params_json or {}).get("operation_id") == str(result.policy_id)
+        ]
+        ok = (
+            gate["triggered"]
+            and successor is not None
+            and successor.lease.epoch != handle_a.lease.epoch
+            and gate.get("prov_state") == "pending"
+            and gate.get("prov_epoch") == handle_a.lease.epoch
+            and gate.get("info_epoch_after_b_activate") == successor.lease.epoch
+            and not result.confirmed
+            and b_revoke is not None
+            and b_revoke.confirmed
+            and log_a is not None and log_a.revoked_at is None
+            and log_a.deactivated_at is None
+            and log_b is not None and log_b.revoked_at is not None
+            and log_b.deactivated_at is not None
+            and run_final is not None
+            and run_final.revocation_state == "confirmed"
+            and run_final.egress_epoch == successor.lease.epoch
+            and run_final.egress_token == successor.lease.token
+            and definitive_a is None
+            and comp_params
+            and comp_params[-1].get("log_compensated") is True
+            and comp_params[-1].get("run_compensated") is False
+        )
+        print(
+            f"RESULTAT:{'OK' if ok else 'REFUSE'} revoke-postcommit-takeover "
+            f"epoch_a={handle_a.lease.epoch} epoch_b={successor.lease.epoch if successor else '-'} "
+            f"prov_state={gate.get('prov_state')} a_confirmed={result.confirmed} "
+            f"b_confirmed={b_revoke.confirmed if b_revoke else '-'} "
+            f"a_log_null={log_a is not None and log_a.revoked_at is None} "
+            f"b_log_set={log_b is not None and log_b.revoked_at is not None} "
+            f"run_state={run_final.revocation_state if run_final else '-'} "
+            f"run_epoch={run_final.egress_epoch if run_final else '-'} "
+            f"comp={comp_params[-1].get('compensation_result') if comp_params else 'absent'}"
+        )
+        if successor is not None:
+            await lock.release(successor)
+        await lock.release(handle_a)
+    finally:
+        await redis.aclose()
+        await engine.dispose()
+
+
 async def main() -> None:
     mode = sys.argv[1]
     if mode == "setup":
@@ -713,6 +875,8 @@ async def main() -> None:
         await cmd_epoch_negative(uuid.UUID(sys.argv[2]))
     elif mode == "revoke-lease-replaced":
         await cmd_revoke_lease_replaced(uuid.UUID(sys.argv[2]))
+    elif mode == "revoke-postcommit-takeover":
+        await cmd_revoke_postcommit_takeover(uuid.UUID(sys.argv[2]))
     elif mode == "epoch-tamper":
         await cmd_epoch_tamper(uuid.UUID(sys.argv[2]))
     else:
