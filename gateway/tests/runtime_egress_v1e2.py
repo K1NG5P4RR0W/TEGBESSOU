@@ -480,22 +480,28 @@ def main() -> int:
     # écrire les accusés. L'altération de l'epoch exige donc l'accès   #
     # écrivain Gateway (domaine de confiance du publisher signataire). #
     # ------------------------------------------------------------------ #
+    # Tentatives d'ÉCRITURE réelles (sonde) : `test -w` busybox en root
+    # suit les bits de mode et ment sur un montage RO — seul le touch fait
+    # foi (EROFS attendu côté sas sur le volume politiques, côté Gateway
+    # sur le volume accusés).
     sas_write = compose(
-        "exec", "-T", "egress-gateway", "test", "-w", "/etc/egress/policy", timeout=60
+        "exec", "-T", "egress-gateway", "touch", "/etc/egress/dynamic/.probe-s4e",
+        timeout=60,
     )
     gw_write_policy = compose(
-        "exec", "-T", "gateway", "test", "-w", "/etc/egress/dynamic", timeout=60
+        "exec", "-T", "gateway", "touch", "/etc/egress/dynamic/.probe-s4e", timeout=60
     )
+    compose("exec", "-T", "gateway", "rm", "-f", "/etc/egress/dynamic/.probe-s4e", timeout=60)
     gw_write_receipts = compose(
-        "exec", "-T", "gateway", "test", "-w", "/etc/egress/receipts", timeout=60
+        "exec", "-T", "gateway", "touch", "/etc/egress/receipts/.probe-s4e", timeout=60
     )
     record(
         "S4e frontières volume : sas RO sur politiques, Gateway RW policy / RO receipts",
         sas_write.returncode != 0
         and gw_write_policy.returncode == 0
         and gw_write_receipts.returncode != 0,
-        f"sas_policy_w={sas_write.returncode} gw_policy_w={gw_write_policy.returncode} "
-        f"gw_receipts_w={gw_write_receipts.returncode}",
+        f"sas_policy_touch={sas_write.returncode} gw_policy_touch={gw_write_policy.returncode} "
+        f"gw_receipts_touch={gw_write_receipts.returncode}",
     )
 
     # ------------------------------------------------------------------ #
